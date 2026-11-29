@@ -1,4 +1,4 @@
-# MyMeter Energy (PSE&G & Beyond) for Home Assistant
+# MyMeter Utilities (PSE&G & Beyond) for Home Assistant
 
 [![HACS Default](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/default)
 [![GitHub Release](https://img.shields.io/github/v/release/sidprax/ha-pseg)](https://github.com/sidprax/ha-pseg/releases)
