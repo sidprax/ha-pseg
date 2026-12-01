@@ -5,6 +5,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 import requests
@@ -309,10 +310,41 @@ def import_gas_statistics(records, existing):
     return metadata, rows
 
 
+def test_gas_statistics_book_tester_readings_in_months_they_end():
+    # Starts are assumed to be the day after the previous end, except 12/30/2025.
+    periods = [
+        (date(2025, 12, 30), date(2026, 1, 28), 257.67),
+        (date(2026, 1, 29), date(2026, 2, 27), 273.64),
+        (date(2026, 2, 28), date(2026, 3, 31), 134.07),
+        (date(2026, 4, 1), date(2026, 4, 29), 58.71),
+        (date(2026, 4, 30), date(2026, 5, 29), 25.09),
+        (date(2026, 5, 30), date(2026, 6, 29), 12.54),
+        (date(2026, 6, 30), date(2026, 7, 29), 9.39),
+        (date(2026, 7, 30), date(2026, 8, 27), 10.44),
+        (date(2026, 8, 28), date(2026, 9, 28), 14.62),
+        (date(2026, 9, 29), date(2026, 10, 28), 30.29),
+    ]
+    records = [
+        {"start": start, "end": end, "ccf": ccf}
+        for start, end, ccf in periods
+    ]
+    _, rows = import_gas_statistics(list(reversed(records)), {"pseg:gas_consumption": []})
+
+    local_starts = [row["start"].astimezone(ZoneInfo("America/New_York")) for row in rows]
+    assert len(rows) == 10
+    assert [start.date() for start in local_starts] == [end for _, end, _ in periods]
+    assert [start.month for start in local_starts] == list(range(1, 11))
+    assert all(start.hour == start.minute == start.second == 0 for start in local_starts)
+    assert rows[0]["start"] == datetime(2026, 1, 28, 5, tzinfo=UTC)
+    assert rows[2]["start"] == datetime(2026, 3, 31, 4, tzinfo=UTC)
+    assert [row["state"] for row in rows] == [ccf for _, _, ccf in periods]
+    assert [rows[i]["state"] for i in (2, 3, 4)] == [134.07, 58.71, 25.09]
+
+
 def test_gas_statistics_use_local_midnight_and_previous_sum_baseline():
     records = [
-        {"start": date(2026, 12, 1), "ccf": 10.0},
-        {"start": date(2027, 1, 1), "ccf": 20.0},
+        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
     ]
     existing = {
         "pseg:gas_consumption": [{
@@ -342,21 +374,25 @@ def test_gas_statistics_use_local_midnight_and_previous_sum_baseline():
 
 def test_gas_statistics_store_summer_billing_period_at_edt_midnight():
     _, rows = import_gas_statistics(
-        [{"start": date(2026, 7, 14), "ccf": 10.0}],
+        [{"start": date(2026, 7, 14), "end": datetime(2026, 8, 11, 15), "ccf": 10.0}],
         {"pseg:gas_consumption": []},
     )
 
-    assert rows[0]["start"] == datetime(2026, 7, 14, 4, tzinfo=UTC)
+    assert rows[0]["start"] == datetime(2026, 8, 11, 4, tzinfo=UTC)
 
 
 def test_gas_statistics_reimport_and_correction_rechain_later_periods():
     records = [
-        {"start": date(2026, 12, 1), "ccf": 10.0},
-        {"start": date(2027, 1, 1), "ccf": 20.0},
+        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
     ]
-    existing = {"pseg:gas_consumption": [{"start": datetime(2026, 11, 1, tzinfo=UTC), "sum": 500}]}
+    existing = {"pseg:gas_consumption": [
+        {"start": datetime(2026, 11, 1, tzinfo=UTC), "sum": 400},
+        {"start": datetime(2026, 11, 20, tzinfo=UTC).timestamp(), "sum": 500},
+    ]}
 
     _, first = import_gas_statistics(records, existing)
+    existing["pseg:gas_consumption"].extend(first)
     _, repeated = import_gas_statistics(records, existing)
     corrected = [dict(records[0], ccf=12.0), records[1]]
     _, corrected_rows = import_gas_statistics(corrected, existing)
@@ -367,10 +403,33 @@ def test_gas_statistics_reimport_and_correction_rechain_later_periods():
 
 def test_gas_statistics_start_at_zero_without_previous_rows():
     _, rows = import_gas_statistics(
-        [{"start": date(2026, 12, 1), "ccf": 10.0}],
+        [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}],
         {"pseg:gas_consumption": []},
     )
     assert rows[0]["sum"] == 10.0
+
+
+def test_gas_statistics_skip_records_without_usable_end():
+    _, rows = import_gas_statistics(
+        [
+            {"start": date(2026, 1, 1), "ccf": 5.0},
+            {"start": date(2026, 1, 1), "end": "2026-01-31", "ccf": 6.0},
+            {"start": date(2026, 2, 1), "end": date(2026, 2, 28), "ccf": 7.0},
+        ],
+        {"pseg:gas_consumption": []},
+    )
+    assert len(rows) == 1
+    assert rows[0]["start"] == datetime(2026, 2, 28, 5, tzinfo=UTC)
+    assert rows[0]["sum"] == 7.0
+
+
+def test_gas_statistics_do_not_access_recorder_without_usable_end():
+    coordinator = PsegDataUpdateCoordinator(MagicMock(), MagicMock(), {})
+    with patch.object(coordinator_module, "get_instance") as get_instance:
+        asyncio.run(coordinator.async_record_gas_statistics([
+            {"start": date(2026, 1, 1), "end": None, "ccf": 5.0},
+        ]))
+    get_instance.assert_not_called()
 
 
 def test_gas_sensor_value_and_period_attributes():
