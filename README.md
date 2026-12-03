@@ -149,6 +149,8 @@ The Energy Dashboard will automatically display your electric usage (and solar g
 
 For New Jersey accounts where Natural Gas is discovered, the integration exposes monthly billing reads in CCF. Each reading covers about 30 days and typically lags by about one month. Add `pseg:gas_consumption` as a gas source in the Energy Dashboard. Gas cost support is not available yet.
 
+Each period appears on its end date, so each month shows the period that ends in it, as on MyMeter. If you used the earlier gas test version, delete `pseg:gas_consumption` once in **Developer Tools** > **Statistics** and reload the integration after updating and restarting Home Assistant.
+
 ## Historical Backfill
 
 To backfill historical usage data from the PSE&G portal into Home Assistant Long-Term Statistics:

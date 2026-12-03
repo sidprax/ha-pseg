@@ -788,11 +788,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
         normalized = []
         for record in records:
-            period_start = record.get("start")
-            if isinstance(period_start, datetime):
-                local_date = period_start.date()
-            elif isinstance(period_start, date):
-                local_date = period_start
+            period_end = record.get("end")
+            if isinstance(period_end, datetime):
+                local_date = period_end.date()
+            elif isinstance(period_end, date):
+                local_date = period_end
             else:
                 continue
             try:
