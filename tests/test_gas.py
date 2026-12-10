@@ -295,7 +295,14 @@ def import_gas_statistics(records, existing):
     recorder.async_add_executor_job = execute
     rows = []
     metadata = {}
-    with patch.object(coordinator_module, "get_instance", return_value=recorder), patch.object(
+    # Own dt_util stub: after test_solar_return.py or test_backfill_statistics.py
+    # patched the shared one, dt_util.as_utc is gone.
+    dt_util = MagicMock()
+    dt_util.UTC = UTC
+    dt_util.as_utc.side_effect = lambda value: value.astimezone(UTC)
+    with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
+        coordinator_module, "get_instance", return_value=recorder
+    ), patch.object(
         coordinator_module, "get_last_statistics", return_value=existing
     ) as get_last, patch.object(
         coordinator_module, "StatisticData", side_effect=lambda **kwargs: kwargs
