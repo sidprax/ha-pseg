@@ -400,15 +400,23 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     async def _async_update_data(self) -> Dict[str, Any]:
         """Fetch data from PSE&G."""
         async with self._portal_lock:
-            if not self._discovery_attempted:
-                try:
-                    self.discovered_services = await self.hass.async_add_executor_job(
-                        self.client.discover_services
-                    )
-                    self._discovery_attempted = True
-                except (PsegAuthError, PsegConnectionError) as err:
-                    _LOGGER.warning("Service discovery failed: %s", err)
+            await self._async_discover_if_needed()
             return await self._async_fetch_and_record()
+
+    async def _async_discover_if_needed(self) -> None:
+        """Discover services once; failures are logged and retried later.
+
+        The caller holds the portal lock.
+        """
+        if self._discovery_attempted:
+            return
+        try:
+            self.discovered_services = await self.hass.async_add_executor_job(
+                self.client.discover_services
+            )
+            self._discovery_attempted = True
+        except (PsegAuthError, PsegConnectionError) as err:
+            _LOGGER.warning("Service discovery failed: %s", err)
 
     async def _async_fetch_and_record(self) -> Dict[str, Any]:
         """Fetch the latest data and record statistics; the caller holds the portal lock."""
@@ -468,6 +476,9 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                         await self.async_record_return_statistics(return_records, is_backfill=False)
                     except Exception as stat_err:
                         _LOGGER.warning("Could not record return statistics into LTS: %s", stat_err)
+                # Discovery before the fetch fails the same way when the session has
+                # expired, so retry it now that re-authentication succeeded.
+                await self._async_discover_if_needed()
                 await self._async_fetch_gas_if_due(data)
                 self.next_update_time = dt_util.utcnow() + self.update_interval
                 data["next_update"] = self.next_update_time.isoformat()
