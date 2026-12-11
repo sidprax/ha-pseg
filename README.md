@@ -17,7 +17,8 @@ Includes a built-in Lovelace card with 7-day and 14-day history views, solar spl
 - **Daily Smart Meter Readings**: Captures daily electricity usage (`sensor.pseg_electricity_consumption`). On PSE&G NJ accounts that also have gas, the electric service is selected before each fetch, so viewing gas in the browser does not change what the integration reads.
 - **Actual & Estimated Cost Tracking**: Queries actual dollar billing from the portal alongside kWh consumption (`sensor.pseg_electricity_cost`), exposing both exact portal billing and derived estimates.
 - **Dynamic 7-Day Average Rate Derivation**: Automatically calculates your effective electric rate (`$/kWh`) from the weighted average of the latest 7 days where both actual cost and kWh are reported by the portal. You can also supply a custom fixed rate in integration options as an override, or fall back to the default rate (`$0.247/kWh`).
-- **Home Assistant Energy Dashboard**: Native Long-Term Statistics (LTS) support for electricity consumption and cost tracking.
+- **Natural Gas (NJ)**: On accounts that also have gas, reads the monthly gas billing periods in CCF (`sensor.pseg_gas_consumption`, statistic `pseg:gas_consumption`). See [Natural Gas (NJ)](#natural-gas-nj).
+- **Home Assistant Energy Dashboard**: Native Long-Term Statistics (LTS) support for electricity consumption and cost tracking, and for gas consumption.
 - **Historical Backfill**: Built-in action (`pseg.backfill_history`) to backfill up to 2 years of historical daily usage and billing cost directly into Home Assistant Energy statistics.
 - **Outdoor Temperature**: Records daily low, average, and high temperatures reported alongside meter readings (`sensor.pseg_outdoor_temperature`).
 - **14-Day History**: Provides 14 days of interval usage and cost data in entity state attributes for local charting.
@@ -144,6 +145,12 @@ For **net-metered solar** accounts, the integration also publishes grid export s
 
 The Energy Dashboard will automatically display your electric usage (and solar grid export, if applicable) with hourly resolution for the last ~14 days and daily trends across the historical backfill range.
 
+### Natural Gas (NJ)
+
+For New Jersey accounts where Natural Gas is discovered, the integration exposes monthly billing reads in CCF. Each reading covers about 30 days and typically lags by about one month. Add `pseg:gas_consumption` as a gas source in the Energy Dashboard. Gas cost support is not available yet.
+
+Each period appears on its end date, so each month shows the period that ends in it, as on MyMeter. If you used the earlier gas test version, delete `pseg:gas_consumption` once in **Developer Tools** > **Statistics** and reload the integration after updating and restarting Home Assistant.
+
 ## Historical Backfill
 
 To backfill historical usage data from the PSE&G portal into Home Assistant Long-Term Statistics:
@@ -201,7 +208,7 @@ If something isn't working, attach a diagnostics file to your [GitHub issue](htt
 2. Open the menu (three dots) on your entry and select **Download diagnostics**.
 3. Attach the downloaded file to the issue.
 
-The file shows the connection status, sign-in method, whether keep-alive is on, update times, which cookies are present, and your latest readings. Cookie values, passwords, MFA codes, your username, and the meter name are removed, and the add-on address keeps only its host and port. Please still look the file over before posting it.
+The file shows the connection status, sign-in method, whether keep-alive is on, update times, which cookies are present, your latest readings, and discovered usage services and meters. Cookie values, passwords, MFA codes, your username, meter names, meter numbers, and internal meter IDs are removed, and the add-on address keeps only its host and port. Please still look the file over before posting it.
 
 ## License
 

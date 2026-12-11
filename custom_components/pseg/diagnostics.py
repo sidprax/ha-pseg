@@ -30,6 +30,8 @@ TO_REDACT = {
     CONF_USERNAME,
     # Poll data: the meter name from the portal is account data
     "meter",
+    "meter_number",
+    "internal_id",
 }
 
 
@@ -80,7 +82,30 @@ def _summarize_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
     summary = async_redact_data(dict(data), TO_REDACT)
     hourly = summary.pop("hourly_records", None)
     summary["hourly_record_count"] = len(hourly) if isinstance(hourly, list) else None
+    gas = summary.pop("gas", None)
+    if isinstance(gas, list):
+        latest = max(
+            gas,
+            key=lambda record: _date_string(record.get("start")) or "",
+            default=None,
+        )
+        summary["gas_summary"] = {
+            "record_count": len(gas),
+            "latest_period": (
+                {
+                    "start": _date_string(latest.get("start")),
+                    "end": _date_string(latest.get("end")),
+                }
+                if latest
+                else None
+            ),
+        }
     return summary
+
+
+def _date_string(value: Any) -> str | None:
+    """Return a date or datetime as an ISO string."""
+    return value.isoformat() if hasattr(value, "isoformat") else None
 
 
 async def async_get_config_entry_diagnostics(
@@ -120,6 +145,7 @@ async def async_get_config_entry_diagnostics(
         "days_used_for_rate": coordinator.days_used_for_rate,
         "has_cookie": bool(coordinator.client.cookie),
         "cookie_names": _cookie_names(coordinator.client.cookie),
+        "services": async_redact_data(coordinator.discovered_services, TO_REDACT),
         "data": _summarize_data(coordinator.data),
     }
     return diagnostics
