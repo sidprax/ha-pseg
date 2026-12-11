@@ -6,7 +6,7 @@
 [![Validate with hassfest](https://github.com/sidprax/ha-pseg/actions/workflows/hassfest.yaml/badge.svg)](https://github.com/sidprax/ha-pseg/actions/workflows/hassfest.yaml)
 [![HACS Action](https://github.com/sidprax/ha-pseg/actions/workflows/hacs.yaml/badge.svg)](https://github.com/sidprax/ha-pseg/actions/workflows/hacs.yaml)
 
-Home Assistant integration for **MyMeter** (VertexOne) utility portals. Currently supports **PSE&G New Jersey** (Electricity, Solar Net-Metering, and Natural Gas in testing on the [`gas` branch](https://github.com/sidprax/ha-pseg/tree/gas)), with experimental **PSEG Long Island** support. We are actively looking for testers on other MyMeter-powered utilities (electric, gas, and water) to expand support across all public MyMeter instances.
+Home Assistant integration for **MyMeter** (VertexOne) utility portals. Currently supports **PSE&G New Jersey** (Electricity, Solar Net-Metering, and Natural Gas), with experimental **PSEG Long Island** support. We are actively looking for testers on other MyMeter-powered utilities (electric, gas, and water) to expand support across all public MyMeter instances.
 
 Includes a built-in Lovelace card with 7-day and 14-day history views, solar split/net return bars, kWh / cost switching, and CCF gas support.
 
@@ -50,7 +50,7 @@ While this integration originated for PSE&G New Jersey, the underlying portal pl
 The long-term goal is to make both this integration and the companion add-on work with any public MyMeter instance:
 
 - **Currently Supported**:
-  - **PSE&G New Jersey**: Full support for electricity (including net-metered solar grid export) across all four authentication methods. Natural gas (monthly CCF) is currently in testing on the [`gas` branch](https://github.com/sidprax/ha-pseg/tree/gas).
+  - **PSE&G New Jersey**: Full support for electricity (including net-metered solar grid export) and monthly natural gas (CCF) across all four authentication methods.
   - **PSEG Long Island (Experimental)**: Supported via manual browser cookie.
 - **Help Test Other Utilities**:
   If you use PSEG Long Island or another utility powered by MyMeter (electric, gas, or water) and are interested in helping test or expand support, please [open an issue](https://github.com/sidprax/ha-pseg/issues) or comment on [#2](https://github.com/sidprax/ha-pseg/issues/2).
