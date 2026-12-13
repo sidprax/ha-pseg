@@ -193,6 +193,33 @@ def test_coordinator_retries_failed_discovery_and_fetches_gas(discovery_error):
     asyncio.run(run())
 
 
+def test_coordinator_retries_discovery_after_silent_reauth():
+    """An expired session at startup must not hide gas until the next reload (#33)."""
+    async def run():
+        coordinator = make_coordinator([])
+        coordinator.client.discover_services.side_effect = [
+            PsegAuthError("Session expired: Redirected to login"),
+            [{"type_id": 1, "label": "Electric"}, {"type_id": 4, "label": "Natural Gas"}],
+        ]
+        coordinator.client.fetch_energy_data.side_effect = [
+            PsegAuthError("Session expired: Redirected to login"),
+            {"hourly_records": []},
+        ]
+        coordinator.async_reauthenticate = AsyncMock(return_value=True)
+        gas = [{"start": date(2026, 8, 1), "end": date(2026, 8, 31), "ccf": 42.0, "meter": "fake"}]
+        coordinator.client.fetch_gas_data.return_value = gas
+
+        data = await coordinator._async_update_data()
+
+        coordinator.async_reauthenticate.assert_awaited_once()
+        assert coordinator.client.discover_services.call_count == 2
+        assert coordinator.has_gas_service
+        assert data["gas"] == gas
+        coordinator.client.fetch_gas_data.assert_called_once()
+
+    asyncio.run(run())
+
+
 def test_coordinator_does_not_repeat_successful_discovery():
     async def run():
         coordinator = make_coordinator([{"type_id": 1, "label": "Electric"}])
