@@ -230,6 +230,7 @@ class TestDiagnostics(unittest.TestCase):
                 "latest_period": {"start": "2026-08-01", "end": "2026-08-31"},
             },
         )
+        self.assertIsNone(result["coordinator"]["gas_rate"])
         self.assertNotIn("000000000007", json.dumps(result))
 
     def test_auth_server_url_never_leaks_credentials(self):

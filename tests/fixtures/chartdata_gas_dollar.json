@@ -1,0 +1,32 @@
+{
+  "AjaxResults": [],
+  "Data": {
+    "series": [
+      {
+        "visible": false,
+        "data": [[1785542400000, 145.25], [1788220800000, 12.5]]
+      },
+      {
+        "name": "000000000042 (PGBRSGH)",
+        "tooltip": {"valuePrefix": "$", "valueDecimals": 2},
+        "data": [
+          {"x": 1785542400000, "y": 145.25, "hs": {"start": "7/14/2026", "end": "8/11/2026"}, "v": false},
+          {"x": 1788220800000, "y": 12.5, "hs": {"start": "8/12/2026", "end": "9/10/2026"}, "v": false},
+          {"x": 1790812800000, "y": null, "hs": null, "v": false}
+        ]
+      },
+      {
+        "name": "000000000043 (PGBRSGH)",
+        "tooltip": {"valuePrefix": "$", "valueDecimals": 2},
+        "data": []
+      },
+      {
+        "name": "Temperature",
+        "tooltip": {"valueSuffix": " \u00b0F"},
+        "data": [
+          {"x": 1785542400000, "y": 77.1, "hs": {"start": "7/14/2026", "end": "8/11/2026"}}
+        ]
+      }
+    ]
+  }
+}

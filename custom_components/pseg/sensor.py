@@ -91,17 +91,28 @@ async def async_setup_entry(
         PsegNextUpdateSensor(coordinator, entry),
         PsegConnectionStatusSensor(coordinator, entry),
     ]
+    gas_consumption_added = False
+    gas_cost_added = False
     if coordinator.has_gas_service:
         entities.append(PsegGasConsumptionSensor(coordinator, entry))
-    gas_sensor_added = coordinator.has_gas_service
+        gas_consumption_added = True
+        if coordinator.has_gas_cost:
+            entities.append(PsegGasCostSensor(coordinator, entry))
+            gas_cost_added = True
 
     async_add_entities(entities)
 
     def _add_gas_sensor() -> None:
-        nonlocal gas_sensor_added
-        if not gas_sensor_added and coordinator.has_gas_service:
-            gas_sensor_added = True
-            async_add_entities([PsegGasConsumptionSensor(coordinator, entry)])
+        nonlocal gas_consumption_added, gas_cost_added
+        new_entities: list[PsegBaseSensor] = []
+        if not gas_consumption_added and coordinator.has_gas_service:
+            gas_consumption_added = True
+            new_entities.append(PsegGasConsumptionSensor(coordinator, entry))
+        if not gas_cost_added and coordinator.has_gas_service and coordinator.has_gas_cost:
+            gas_cost_added = True
+            new_entities.append(PsegGasCostSensor(coordinator, entry))
+        if new_entities:
+            async_add_entities(new_entities)
 
     entry.async_on_unload(coordinator.async_add_listener(_add_gas_sensor))
 
@@ -271,6 +282,78 @@ class PsegGasConsumptionSensor(PsegBaseSensor):
             "period_start": latest.get("start"),
             "period_end": latest.get("end"),
             ATTR_METER: latest.get("meter"),
+        }
+
+
+class PsegGasCostSensor(PsegBaseSensor):
+    """Sensor for the latest natural gas billing-period cost in USD."""
+
+    _attr_name = "Gas Cost"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_state_class = None
+    _attr_native_unit_of_measurement = "USD"
+    _attr_icon = "mdi:currency-usd"
+
+    def __init__(self, coordinator: PsegDataUpdateCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry, "gas_cost")
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the latest billing-period gas cost in USD."""
+        records = self._data.get("gas", []) if self._data else []
+        if not records:
+            return None
+        latest = records[-1]
+        rate = self.coordinator.gas_rate
+        if rate is not None:
+            ccf = latest.get("ccf")
+            if ccf is None:
+                return None
+            try:
+                return round(float(ccf) * rate, 2)
+            except (TypeError, ValueError):
+                return None
+        portal_cost = latest.get("cost")
+        if portal_cost is None:
+            return None
+        try:
+            return round(float(portal_cost), 2)
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the latest billing-period boundaries, meter, and cost source metadata."""
+        records = self._data.get("gas", []) if self._data else []
+        if not records:
+            return {}
+        latest = records[-1]
+        rate = self.coordinator.gas_rate
+        if rate is not None:
+            is_exact = False
+            rate_applied: float | None = rate
+            rate_source = "user_configured"
+        else:
+            is_exact = bool(latest.get("is_exact_cost"))
+            portal_cost = latest.get("cost")
+            ccf = latest.get("ccf")
+            rate_applied = None
+            if portal_cost is not None and ccf:
+                try:
+                    ccf_val = float(ccf)
+                    if ccf_val > 0:
+                        rate_applied = round(float(portal_cost) / ccf_val, 4)
+                except (TypeError, ValueError):
+                    rate_applied = None
+            rate_source = "portal" if is_exact else "none"
+        return {
+            "period_start": latest.get("start"),
+            "period_end": latest.get("end"),
+            ATTR_METER: latest.get("meter"),
+            ATTR_RATE_APPLIED: rate_applied,
+            ATTR_RATE_SOURCE: rate_source,
+            ATTR_IS_EXACT_PORTAL_COST: is_exact,
+            "estimated": not is_exact,
         }
 
 

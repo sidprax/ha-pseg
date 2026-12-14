@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import logging
+import math
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
@@ -23,6 +24,7 @@ from .const import (
     CONF_AUTH_TYPE,
     CONF_COOKIE,
     CONF_ELECTRIC_RATE,
+    CONF_GAS_RATE,
     CONF_KEEP_ALIVE,
     CONF_MFA_CODE,
     CONF_MFA_METHOD,
@@ -860,10 +862,21 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             rate = user_input.get(CONF_ELECTRIC_RATE)
             if rate is not None:
                 try:
-                    if float(rate) <= 0:
+                    rate_float = float(rate)
+                    if not math.isfinite(rate_float) or rate_float <= 0:
                         user_input[CONF_ELECTRIC_RATE] = None
                 except (ValueError, TypeError):
                     user_input[CONF_ELECTRIC_RATE] = None
+
+            # If user left gas rate empty or entered <= 0, normalize to None to disable gas cost
+            gas_rate = user_input.get(CONF_GAS_RATE)
+            if gas_rate is not None:
+                try:
+                    gas_rate_float = float(gas_rate)
+                    if not math.isfinite(gas_rate_float) or gas_rate_float <= 0:
+                        user_input[CONF_GAS_RATE] = None
+                except (ValueError, TypeError):
+                    user_input[CONF_GAS_RATE] = None
 
             # Normalize auth_server_url (allow empty for cookie-only users)
             auth_url = user_input.get(CONF_AUTH_SERVER_URL)
@@ -883,6 +896,10 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             CONF_ELECTRIC_RATE,
             self.config_entry.data.get(CONF_ELECTRIC_RATE),
         )
+        current_gas_rate = self.config_entry.options.get(
+            CONF_GAS_RATE,
+            self.config_entry.data.get(CONF_GAS_RATE),
+        )
         current_auth_url = self.config_entry.options.get(
             CONF_AUTH_SERVER_URL,
             self.config_entry.data.get(CONF_AUTH_SERVER_URL, ""),
@@ -892,7 +909,7 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         if current_rate is not None:
             try:
                 rate_val = float(current_rate)
-                if rate_val > 0:
+                if math.isfinite(rate_val) and rate_val > 0:
                     schema_dict[vol.Optional(CONF_ELECTRIC_RATE, default=rate_val)] = vol.Coerce(float)
                 else:
                     schema_dict[vol.Optional(CONF_ELECTRIC_RATE)] = vol.Coerce(float)
@@ -900,6 +917,18 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 schema_dict[vol.Optional(CONF_ELECTRIC_RATE)] = vol.Coerce(float)
         else:
             schema_dict[vol.Optional(CONF_ELECTRIC_RATE)] = vol.Coerce(float)
+
+        if current_gas_rate is not None:
+            try:
+                gas_rate_val = float(current_gas_rate)
+                if math.isfinite(gas_rate_val) and gas_rate_val > 0:
+                    schema_dict[vol.Optional(CONF_GAS_RATE, default=gas_rate_val)] = vol.Coerce(float)
+                else:
+                    schema_dict[vol.Optional(CONF_GAS_RATE)] = vol.Coerce(float)
+            except (ValueError, TypeError):
+                schema_dict[vol.Optional(CONF_GAS_RATE)] = vol.Coerce(float)
+        else:
+            schema_dict[vol.Optional(CONF_GAS_RATE)] = vol.Coerce(float)
 
         auth_url_val = str(current_auth_url) if current_auth_url else ""
         schema_dict[vol.Optional(CONF_AUTH_SERVER_URL, default=auth_url_val)] = str
