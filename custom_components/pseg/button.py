@@ -49,4 +49,4 @@ class PsegRefreshButton(CoordinatorEntity[PsegDataUpdateCoordinator], ButtonEnti
     async def async_press(self) -> None:
         """Handle manual refresh press."""
         _LOGGER.info("Manual refresh triggered via button.pseg_refresh_data")
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_force_refresh()

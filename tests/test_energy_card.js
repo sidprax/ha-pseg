@@ -210,6 +210,50 @@ test("gas consumption entity renders CCF billing-period mode without return", ()
   });
 
   assert.match(html, /Usage \(CCF\)/);
+  assert.match(html, /Monthly/);
   assert.match(html, /42\.00/);
   assert.doesNotMatch(html, /class="bar-track bar-track-split"/);
+});
+
+test("gas consumption card renders multi-period history and supports dollar toggle when cost is present", () => {
+  const { Card } = browser();
+  const gasState = {
+    state: "89.73",
+    attributes: {
+      device_class: "gas",
+      unit_of_measurement: "CCF",
+      meter: "Gas #9999",
+      period_start: "2026-10-29",
+      period_end: "2026-11-30",
+      latest_date: "2026-11-30",
+      latest_cost: 99.91,
+      billing_interval: "monthly",
+      history: [
+        { date: "2026-10-28", start: "2026-09-30", end: "2026-10-28", ccf: 37.6, cost: 46.84, is_exact_cost: true },
+        { date: "2026-11-30", start: "2026-10-29", end: "2026-11-30", ccf: 89.73, cost: 99.91, is_exact_cost: true },
+      ],
+    },
+  };
+
+  const ccfHtml = render(Card, "sensor.pseg_gas_consumption", {
+    states: {
+      "sensor.pseg_gas_consumption": gasState,
+      "input_boolean.pseg_display_dollars": { state: "off", attributes: {} },
+    },
+  });
+  assert.match(ccfHtml, /Monthly/);
+  assert.match(ccfHtml, /Usage \(CCF\)/);
+  assert.match(ccfHtml, /10\/26/);
+  assert.match(ccfHtml, /11\/26/);
+  assert.match(ccfHtml, /2026-10-29 to 2026-11-30: 89\.73 CCF/);
+
+  const dollarHtml = render(Card, "sensor.pseg_gas_consumption", {
+    states: {
+      "sensor.pseg_gas_consumption": gasState,
+      "input_boolean.pseg_display_dollars": { state: "on", attributes: {} },
+    },
+  });
+  assert.match(dollarHtml, /Usage \(\$\)/);
+  assert.match(dollarHtml, /99\.91/);
+  assert.match(dollarHtml, /\$100/);
 });

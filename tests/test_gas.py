@@ -474,6 +474,7 @@ def test_gas_statistics_do_not_access_recorder_without_usable_end():
 
 def test_gas_sensor_value_and_period_attributes():
     coordinator = MagicMock()
+    coordinator.gas_rate = None
     coordinator.data = {
         "gas": [{
             "start": date(2026, 8, 1),
@@ -490,7 +491,18 @@ def test_gas_sensor_value_and_period_attributes():
     assert sensor.extra_state_attributes == {
         "period_start": date(2026, 8, 1),
         "period_end": date(2026, 8, 31),
+        "latest_date": "2026-08-31",
+        "period_days": 31,
+        "billing_interval": "monthly",
         "meter": "fake meter",
+        "history": [{
+            "date": "2026-08-31",
+            "start": "2026-08-01",
+            "end": "2026-08-31",
+            "ccf": 42.5,
+            "cost": None,
+            "is_exact_cost": False,
+        }],
     }
     assert sensor._attr_state_class is None
 
@@ -662,6 +674,8 @@ def test_gas_cost_sensor_value_and_attributes():
     assert sensor.extra_state_attributes == {
         "period_start": date(2026, 10, 29),
         "period_end": date(2026, 11, 30),
+        "period_days": 33,
+        "billing_interval": "monthly",
         "meter": "fake meter",
         "rate_applied": 1.45,
         "rate_source": "user_configured",
@@ -887,6 +901,8 @@ def test_gas_cost_sensor_uses_exact_portal_cost_when_no_rate_override():
     assert sensor.extra_state_attributes == {
         "period_start": date(2026, 10, 29),
         "period_end": date(2026, 11, 30),
+        "period_days": 33,
+        "billing_interval": "monthly",
         "meter": "fake meter",
         "rate_applied": 1.1135,
         "rate_source": "portal",
@@ -923,6 +939,109 @@ def test_late_gas_cost_sensor_added_when_portal_cost_arrives_after_discovery():
 
     assert len([e for e in entities if isinstance(e, PsegGasConsumptionSensor)]) == 1
     assert len([e for e in entities if isinstance(e, PsegGasCostSensor)]) == 1
+
+
+def test_manual_force_refresh_clears_gas_cooldown():
+    async def run():
+        coordinator = make_coordinator([
+            {"type_id": 1, "label": "Electric"},
+            {"type_id": 4, "label": "Natural Gas"},
+        ])
+        gas_v1 = [{"start": date(2026, 9, 30), "end": date(2026, 10, 28), "ccf": 37.6, "meter": "fake"}]
+        gas_v2 = gas_v1 + [{"start": date(2026, 10, 29), "end": date(2026, 11, 30), "ccf": 89.73, "meter": "fake"}]
+        coordinator.client.fetch_gas_data.side_effect = [gas_v1, gas_v2]
+
+        first = await coordinator._async_update_data()
+        assert first["gas"] == gas_v1
+        assert coordinator.client.fetch_gas_data.call_count == 1
+
+        # Regular poll within 24h skips gas fetch
+        second = await coordinator._async_update_data()
+        assert second["gas"] == gas_v1
+        assert coordinator.client.fetch_gas_data.call_count == 1
+
+        # Manual refresh resets gas cooldown and fetches updated gas billing read
+        coordinator.async_request_refresh = AsyncMock(side_effect=coordinator._async_update_data)
+        await coordinator.async_force_refresh()
+        assert coordinator.client.fetch_gas_data.call_count == 2
+        assert coordinator._gas_data == gas_v2
+
+    asyncio.run(run())
+
+
+def test_gas_sensors_restore_state_when_coordinator_has_no_gas_yet():
+    coordinator = MagicMock()
+    coordinator.data = None
+    coordinator._last_valid_data = None
+    coordinator.gas_rate = 1.25
+    entry = MagicMock()
+    entry.entry_id = "entry"
+
+    restored_usage = MagicMock()
+    restored_usage.state = "89.73"
+    restored_usage.attributes = {
+        "period_start": "2026-10-29",
+        "period_end": "2026-11-30",
+        "billing_interval": "monthly",
+        "friendly_name": "PSE&G Gas Consumption",
+    }
+    usage_sensor = PsegGasConsumptionSensor(coordinator, entry)
+    usage_sensor._restored_state = restored_usage
+    assert usage_sensor.native_value == 89.73
+    assert usage_sensor.extra_state_attributes == {
+        "period_start": "2026-10-29",
+        "period_end": "2026-11-30",
+        "billing_interval": "monthly",
+    }
+
+    restored_cost = MagicMock()
+    restored_cost.state = "99.91"
+    restored_cost.attributes = {"billing_interval": "monthly", "unit_of_measurement": "USD"}
+    cost_sensor = PsegGasCostSensor(coordinator, entry)
+    cost_sensor._restored_state = restored_cost
+    assert cost_sensor.native_value == 99.91
+    assert cost_sensor.extra_state_attributes == {"billing_interval": "monthly"}
+
+
+def test_gas_consumption_sensor_history_includes_resolved_costs_and_caps_at_12():
+    coordinator = MagicMock()
+    coordinator.gas_rate = None
+    coordinator.data = {
+        "gas": [
+            {
+                "start": date(2025, m, 1),
+                "end": date(2025, m, 28),
+                "ccf": float(m * 10),
+                "cost": float(m * 11),
+                "is_exact_cost": True,
+                "meter": "fake meter",
+            }
+            for m in range(1, 13)
+        ] + [{
+            "start": date(2026, 1, 1),
+            "end": date(2026, 1, 31),
+            "ccf": 210.0,
+            "cost": 235.5,
+            "is_exact_cost": True,
+            "meter": "fake meter",
+        }]
+    }
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    sensor = PsegGasConsumptionSensor(coordinator, entry)
+    attrs = sensor.extra_state_attributes
+
+    assert len(attrs["history"]) == 12
+    assert attrs["history"][0]["date"] == "2025-02-28"
+    assert attrs["history"][-1] == {
+        "date": "2026-01-31",
+        "start": "2026-01-01",
+        "end": "2026-01-31",
+        "ccf": 210.0,
+        "cost": 235.5,
+        "is_exact_cost": True,
+    }
+    assert attrs["latest_cost"] == 235.5
 
 
 def test_gas_monthly_base_charge_prorates_by_period_days():
@@ -962,8 +1081,45 @@ def test_gas_monthly_base_charge_prorates_by_period_days():
     ):
         asyncio.run(coordinator.async_record_gas_statistics(records))
 
+    # Sorted by period end: Mar 30 (59d) first, then Aug 28 (29d)
     cost_rows = imported["pseg:gas_cost"]
     expected_mar = round(297.659 * 1.056 + 8.05 * (59 / 30.0), 4)
     expected_aug = round(9.399 * 1.056 + 8.05 * (29 / 30.0), 4)
     assert [row["state"] for row in cost_rows] == [expected_mar, expected_aug]
     assert cost_rows[-1]["sum"] == round(expected_mar + expected_aug, 4)
+
+
+def test_backfill_history_also_backfills_gas_when_gas_service_discovered():
+    async def run():
+        coordinator = make_coordinator([
+            {"type_id": 1, "label": "Electric"},
+            {"type_id": 4, "label": "Natural Gas"},
+        ])
+        coordinator.discovered_services = [
+            {"type_id": 1, "label": "Electric"},
+            {"type_id": 4, "label": "Natural Gas"},
+        ]
+        coordinator.client.fetch_history_range.return_value = [
+            {"date": "2026-12-01", "kwh": 20.0, "cost": 5.0},
+        ]
+        gas_records = [
+            {"start": date(2025, 5, 31), "end": date(2025, 6, 27), "ccf": 12.6, "meter": "fake"},
+            {"start": date(2026, 10, 29), "end": date(2026, 11, 30), "ccf": 89.73, "meter": "fake"},
+        ]
+        coordinator.client.fetch_gas_data.return_value = gas_records
+        coordinator.async_record_statistics = AsyncMock(return_value=1)
+        coordinator.async_record_gas_statistics = AsyncMock()
+        coordinator.async_set_updated_data = MagicMock()
+        coordinator._last_valid_data = {}
+
+        inserted = await coordinator.async_backfill_history("2024-12-14", "2026-12-14")
+
+        assert inserted == 1
+        coordinator.client.fetch_gas_data.assert_called_once()
+        months_arg = coordinator.client.fetch_gas_data.call_args.args[0]
+        assert months_arg >= 24
+        coordinator.async_record_gas_statistics.assert_awaited_once_with(gas_records)
+        assert coordinator._gas_data == gas_records
+        assert coordinator._last_valid_data["gas"] == gas_records
+
+    asyncio.run(run())
