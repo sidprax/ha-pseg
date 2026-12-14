@@ -24,6 +24,7 @@ from .const import (
     CONF_AUTH_TYPE,
     CONF_COOKIE,
     CONF_ELECTRIC_RATE,
+    CONF_GAS_MONTHLY_CHARGE,
     CONF_GAS_RATE,
     CONF_KEEP_ALIVE,
     CONF_MFA_CODE,
@@ -878,6 +879,16 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 except (ValueError, TypeError):
                     user_input[CONF_GAS_RATE] = None
 
+            # Normalize optional fixed monthly gas base charge
+            gas_monthly = user_input.get(CONF_GAS_MONTHLY_CHARGE)
+            if gas_monthly is not None:
+                try:
+                    gas_monthly_float = float(gas_monthly)
+                    if not math.isfinite(gas_monthly_float) or gas_monthly_float <= 0:
+                        user_input[CONF_GAS_MONTHLY_CHARGE] = None
+                except (ValueError, TypeError):
+                    user_input[CONF_GAS_MONTHLY_CHARGE] = None
+
             # Normalize auth_server_url (allow empty for cookie-only users)
             auth_url = user_input.get(CONF_AUTH_SERVER_URL)
             if auth_url:
@@ -899,6 +910,10 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         current_gas_rate = self.config_entry.options.get(
             CONF_GAS_RATE,
             self.config_entry.data.get(CONF_GAS_RATE),
+        )
+        current_gas_monthly = self.config_entry.options.get(
+            CONF_GAS_MONTHLY_CHARGE,
+            self.config_entry.data.get(CONF_GAS_MONTHLY_CHARGE),
         )
         current_auth_url = self.config_entry.options.get(
             CONF_AUTH_SERVER_URL,
@@ -929,6 +944,18 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 schema_dict[vol.Optional(CONF_GAS_RATE)] = vol.Coerce(float)
         else:
             schema_dict[vol.Optional(CONF_GAS_RATE)] = vol.Coerce(float)
+
+        if current_gas_monthly is not None:
+            try:
+                gas_monthly_val = float(current_gas_monthly)
+                if math.isfinite(gas_monthly_val) and gas_monthly_val > 0:
+                    schema_dict[vol.Optional(CONF_GAS_MONTHLY_CHARGE, default=gas_monthly_val)] = vol.Coerce(float)
+                else:
+                    schema_dict[vol.Optional(CONF_GAS_MONTHLY_CHARGE)] = vol.Coerce(float)
+            except (ValueError, TypeError):
+                schema_dict[vol.Optional(CONF_GAS_MONTHLY_CHARGE)] = vol.Coerce(float)
+        else:
+            schema_dict[vol.Optional(CONF_GAS_MONTHLY_CHARGE)] = vol.Coerce(float)
 
         auth_url_val = str(current_auth_url) if current_auth_url else ""
         schema_dict[vol.Optional(CONF_AUTH_SERVER_URL, default=auth_url_val)] = str

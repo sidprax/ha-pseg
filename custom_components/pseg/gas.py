@@ -169,6 +169,64 @@ def parse_gas_cost_data(
     return max(pool, key=lambda costs: max(start for start, _ in costs))
 
 
+def billing_period_days(start: Any, end: Any) -> int | None:
+    """Return inclusive day count between billing period start and end dates."""
+    if start is None or end is None:
+        return None
+    start_d = start.date() if isinstance(start, datetime) else start
+    end_d = end.date() if isinstance(end, datetime) else end
+    if hasattr(end_d, "__sub__") and hasattr(start_d, "year") and hasattr(end_d, "year"):
+        days = (end_d - start_d).days + 1
+        return days if days > 0 else None
+    return None
+
+
+def calculate_gas_cost(
+    record: dict[str, Any],
+    gas_rate: float | None,
+    gas_monthly_charge: float | None = None,
+    *,
+    decimals: int = 4,
+) -> tuple[float | None, bool]:
+    """Return (cost_usd, is_exact_portal_cost) for a gas billing period.
+
+    When gas_rate is configured, computes ccf * gas_rate plus any optional
+    gas_monthly_charge prorated by (billing_period_days / 30.0). Otherwise
+    falls back to exact portal dollar amounts when present on the record.
+    """
+    if gas_rate is not None:
+        ccf = record.get("ccf")
+        if ccf is None or isinstance(ccf, bool):
+            return None, False
+        try:
+            ccf_val = float(ccf)
+        except (TypeError, ValueError):
+            return None, False
+        if not math.isfinite(ccf_val):
+            return None, False
+        total = ccf_val * gas_rate
+        if (
+            isinstance(gas_monthly_charge, (int, float))
+            and not isinstance(gas_monthly_charge, bool)
+            and math.isfinite(gas_monthly_charge)
+            and gas_monthly_charge > 0
+        ):
+            days = billing_period_days(record.get("start"), record.get("end")) or 30
+            total += gas_monthly_charge * (days / 30.0)
+        return round(total, decimals), False
+
+    portal_cost = record.get("cost")
+    if portal_cost is None or isinstance(portal_cost, bool):
+        return None, False
+    try:
+        parsed = float(portal_cost)
+    except (TypeError, ValueError):
+        return None, False
+    if not math.isfinite(parsed):
+        return None, False
+    return round(parsed, decimals), bool(record.get("is_exact_cost"))
+
+
 def attach_gas_costs(
     records: list[dict[str, Any]],
     cost_by_period: dict[tuple[date, date], float],

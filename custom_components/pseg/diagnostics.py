@@ -144,6 +144,7 @@ async def async_get_config_entry_diagnostics(
         "rate_source": coordinator.rate_source,
         "days_used_for_rate": coordinator.days_used_for_rate,
         "gas_rate": coordinator.gas_rate,
+        "gas_monthly_charge": coordinator.gas_monthly_charge,
         "has_cookie": bool(coordinator.client.cookie),
         "cookie_names": _cookie_names(coordinator.client.cookie),
         "services": async_redact_data(coordinator.discovered_services, TO_REDACT),

@@ -923,3 +923,47 @@ def test_late_gas_cost_sensor_added_when_portal_cost_arrives_after_discovery():
 
     assert len([e for e in entities if isinstance(e, PsegGasConsumptionSensor)]) == 1
     assert len([e for e in entities if isinstance(e, PsegGasCostSensor)]) == 1
+
+
+def test_gas_monthly_base_charge_prorates_by_period_days():
+    from custom_components.pseg.const import CONF_GAS_MONTHLY_CHARGE
+
+    records = [
+        {"start": date(2026, 7, 31), "end": date(2026, 8, 28), "ccf": 9.399},     # 29 days
+        {"start": date(2026, 1, 31), "end": date(2026, 3, 30), "ccf": 297.659},   # 59 days (2-month cycle)
+    ]
+    entry = MagicMock()
+    entry.options = {CONF_GAS_RATE: 1.056, CONF_GAS_MONTHLY_CHARGE: 8.05}
+    coordinator = PsegDataUpdateCoordinator(MagicMock(), MagicMock(), {}, config_entry=entry)
+    assert coordinator.gas_rate == 1.056
+    assert coordinator.gas_monthly_charge == 8.05
+
+    recorder = MagicMock()
+
+    async def execute(func, *args):
+        return func(*args)
+
+    recorder.async_add_executor_job = execute
+    imported = {}
+    dt_util = MagicMock()
+    dt_util.UTC = UTC
+    dt_util.as_utc.side_effect = lambda value: value.astimezone(UTC)
+
+    with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
+        coordinator_module, "get_instance", return_value=recorder
+    ), patch.object(
+        coordinator_module, "get_last_statistics", return_value={}
+    ), patch.object(
+        coordinator_module, "StatisticData", side_effect=lambda **kwargs: kwargs
+    ), patch.object(
+        coordinator_module,
+        "async_add_external_statistics",
+        side_effect=lambda hass, meta, stats: imported.update({meta["statistic_id"]: list(stats)}),
+    ):
+        asyncio.run(coordinator.async_record_gas_statistics(records))
+
+    cost_rows = imported["pseg:gas_cost"]
+    expected_mar = round(297.659 * 1.056 + 8.05 * (59 / 30.0), 4)
+    expected_aug = round(9.399 * 1.056 + 8.05 * (29 / 30.0), 4)
+    assert [row["state"] for row in cost_rows] == [expected_mar, expected_aug]
+    assert cost_rows[-1]["sum"] == round(expected_mar + expected_aug, 4)

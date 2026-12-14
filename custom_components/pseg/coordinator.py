@@ -35,6 +35,7 @@ from .const import (
     CONF_AUTH_TYPE,
     CONF_COOKIE,
     CONF_ELECTRIC_RATE,
+    CONF_GAS_MONTHLY_CHARGE,
     CONF_GAS_RATE,
     CONF_KEEP_ALIVE,
     CONF_PASSWORD,
@@ -47,6 +48,7 @@ from .const import (
     KEEPALIVE_MIN_SECONDS,
     SERVICE_TYPE_GAS,
 )
+from .gas import calculate_gas_cost
 from .pseg_client import PORTAL_TIMEZONE, PsegAuthError, PsegClient, PsegConnectionError
 from .util import get_valid_auth_server_url, is_valid_auth_server_url, sanitize_url_for_logging
 
@@ -154,6 +156,21 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     self.gas_rate = parsed_gas_rate
             except (ValueError, TypeError):
                 self.gas_rate = None
+
+        raw_gas_monthly = None
+        if config_entry and config_entry.options.get(CONF_GAS_MONTHLY_CHARGE) is not None:
+            raw_gas_monthly = config_entry.options.get(CONF_GAS_MONTHLY_CHARGE)
+        elif entry_data.get(CONF_GAS_MONTHLY_CHARGE) is not None:
+            raw_gas_monthly = entry_data.get(CONF_GAS_MONTHLY_CHARGE)
+
+        self.gas_monthly_charge: float | None = None
+        if raw_gas_monthly is not None and not isinstance(raw_gas_monthly, bool):
+            try:
+                parsed_gas_monthly = float(raw_gas_monthly)
+                if math.isfinite(parsed_gas_monthly) and parsed_gas_monthly > 0:
+                    self.gas_monthly_charge = parsed_gas_monthly
+            except (ValueError, TypeError):
+                self.gas_monthly_charge = None
 
         super().__init__(
             hass,
@@ -893,19 +910,16 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 ccf = float(record["ccf"])
             except (KeyError, TypeError, ValueError):
                 continue
-            portal_cost: float | None = None
-            raw_cost = record.get("cost")
-            if raw_cost is not None and not isinstance(raw_cost, bool):
-                try:
-                    parsed_cost = float(raw_cost)
-                    if math.isfinite(parsed_cost):
-                        portal_cost = round(parsed_cost, 4)
-                except (TypeError, ValueError):
-                    portal_cost = None
+            resolved_cost, _ = calculate_gas_cost(
+                record,
+                self.gas_rate,
+                self.gas_monthly_charge,
+                decimals=4,
+            )
             start_utc = datetime.combine(
                 local_date, time.min, tzinfo=PORTAL_TIMEZONE
             ).astimezone(dt_util.UTC)
-            normalized.append({"start": start_utc, "ccf": ccf, "cost": portal_cost})
+            normalized.append({"start": start_utc, "ccf": ccf, "cost": resolved_cost})
 
         if not normalized:
             return
@@ -928,12 +942,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             [(item["start"], item["ccf"]) for item in normalized],
         )
 
-        cost_points: list[tuple[datetime, float]] = []
-        for item in normalized:
-            if self.gas_rate is not None:
-                cost_points.append((item["start"], round(item["ccf"] * self.gas_rate, 4)))
-            elif item["cost"] is not None:
-                cost_points.append((item["start"], item["cost"]))
+        cost_points: list[tuple[datetime, float]] = [
+            (item["start"], item["cost"])
+            for item in normalized
+            if item["cost"] is not None
+        ]
 
         if cost_points:
             cost_id = f"{DOMAIN}:gas_cost"

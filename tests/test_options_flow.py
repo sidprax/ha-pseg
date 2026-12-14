@@ -47,3 +47,21 @@ def test_options_flow_normalizes_gas_rate(config_flow):
     assert submit(-2.0)[CONF_GAS_RATE] is None
     assert submit("bad")[CONF_GAS_RATE] is None
     assert submit(float("nan"))[CONF_GAS_RATE] is None
+
+
+def test_options_flow_normalizes_gas_monthly_charge(config_flow):
+    """Positive gas_monthly_charge is kept; non-positive or invalid values normalize to None."""
+    import asyncio
+
+    from custom_components.pseg.const import CONF_GAS_MONTHLY_CHARGE
+
+    def submit(val):
+        handler = config_flow.PsegOptionsFlowHandler()
+        handler.config_entry = MagicMock(data={}, options={})
+        handler.async_create_entry = MagicMock(side_effect=lambda title, data: data)
+        return asyncio.run(handler.async_step_init({CONF_GAS_MONTHLY_CHARGE: val}))
+
+    assert submit(8.05)[CONF_GAS_MONTHLY_CHARGE] == 8.05
+    assert submit(0)[CONF_GAS_MONTHLY_CHARGE] is None
+    assert submit(-3.0)[CONF_GAS_MONTHLY_CHARGE] is None
+    assert submit("bad")[CONF_GAS_MONTHLY_CHARGE] is None

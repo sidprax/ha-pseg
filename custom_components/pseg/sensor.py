@@ -40,6 +40,7 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import PsegDataUpdateCoordinator
+from .gas import calculate_gas_cost
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -303,23 +304,13 @@ class PsegGasCostSensor(PsegBaseSensor):
         records = self._data.get("gas", []) if self._data else []
         if not records:
             return None
-        latest = records[-1]
-        rate = self.coordinator.gas_rate
-        if rate is not None:
-            ccf = latest.get("ccf")
-            if ccf is None:
-                return None
-            try:
-                return round(float(ccf) * rate, 2)
-            except (TypeError, ValueError):
-                return None
-        portal_cost = latest.get("cost")
-        if portal_cost is None:
-            return None
-        try:
-            return round(float(portal_cost), 2)
-        except (TypeError, ValueError):
-            return None
+        cost_val, _ = calculate_gas_cost(
+            records[-1],
+            getattr(self.coordinator, "gas_rate", None),
+            getattr(self.coordinator, "gas_monthly_charge", None),
+            decimals=2,
+        )
+        return cost_val
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -328,7 +319,8 @@ class PsegGasCostSensor(PsegBaseSensor):
         if not records:
             return {}
         latest = records[-1]
-        rate = self.coordinator.gas_rate
+        rate = getattr(self.coordinator, "gas_rate", None)
+        monthly_charge = getattr(self.coordinator, "gas_monthly_charge", None)
         if rate is not None:
             is_exact = False
             rate_applied: float | None = rate
@@ -346,7 +338,7 @@ class PsegGasCostSensor(PsegBaseSensor):
                 except (TypeError, ValueError):
                     rate_applied = None
             rate_source = "portal" if is_exact else "none"
-        return {
+        attrs: dict[str, Any] = {
             "period_start": latest.get("start"),
             "period_end": latest.get("end"),
             ATTR_METER: latest.get("meter"),
@@ -355,6 +347,14 @@ class PsegGasCostSensor(PsegBaseSensor):
             ATTR_IS_EXACT_PORTAL_COST: is_exact,
             "estimated": not is_exact,
         }
+        if (
+            rate is not None
+            and isinstance(monthly_charge, (int, float))
+            and not isinstance(monthly_charge, bool)
+            and monthly_charge > 0
+        ):
+            attrs["monthly_base_charge"] = monthly_charge
+        return attrs
 
 
 class PsegElectricityCostSensor(PsegBaseSensor):
