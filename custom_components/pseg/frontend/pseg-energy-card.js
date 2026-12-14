@@ -215,15 +215,29 @@ class PsegEnergyCard extends HTMLElement {
       if (isGas && entity && entity.attributes && (!Array.isArray(entity.attributes.history_14d) || entity.attributes.history_14d.length === 0)) {
         const gasHist = Array.isArray(entity.attributes.history) ? entity.attributes.history : [];
         if (gasHist.length > 0) {
-          entity = { ...entity, attributes: { ...entity.attributes, history_14d: gasHist } };
+          const latestPeriod = gasHist[gasHist.length - 1];
+          entity = {
+            ...entity,
+            attributes: {
+              ...entity.attributes,
+              latest_date: entity.attributes.latest_date || entity.attributes.period_end || latestPeriod.end || latestPeriod.date || "",
+              history_14d: gasHist,
+            },
+          };
         } else if (entity.state !== "unavailable" && entity.state !== "unknown" && !isNaN(parseFloat(entity.state))) {
-          const pDate = entity.attributes.period_start || entity.attributes.period_end || new Date().toISOString().slice(0, 10);
+          const pDate = entity.attributes.period_end || entity.attributes.period_start || new Date().toISOString().slice(0, 10);
           entity = {
             ...entity,
             attributes: {
               ...entity.attributes,
               latest_date: entity.attributes.period_end || pDate,
-              history_14d: [{ date: String(pDate), kwh: parseFloat(entity.state) || 0, cost: null }],
+              history_14d: [{
+                date: String(pDate),
+                start: entity.attributes.period_start ? String(entity.attributes.period_start) : null,
+                end: entity.attributes.period_end ? String(entity.attributes.period_end) : String(pDate),
+                kwh: parseFloat(entity.state) || 0,
+                cost: entity.attributes.latest_cost != null ? parseFloat(entity.attributes.latest_cost) : null,
+              }],
             },
           };
         }
@@ -335,14 +349,16 @@ class PsegEnergyCard extends HTMLElement {
     // Reconstruct calendar sequence to avoid missing dates (e.g. 10/10)
     const historyMap = new Map();
     rawHistory.forEach(item => {
-      if (item && (item.date || item.start)) {
-        const dKey = item.date || String(item.start);
+      if (item && (item.date || item.end || item.start)) {
+        const dKey = item.date || String(item.end || item.start);
         historyMap.set(dKey, {
           kwh: parseFloat(item.kwh ?? item.ccf) || 0,
           returnKwh: item.return_kwh != null ? (parseFloat(item.return_kwh) || 0) : 0,
           cost: item.cost != null ? parseFloat(item.cost) : null,
           returnCost: item.return_cost != null ? (parseFloat(item.return_cost) || 0) : 0,
-          isExactCost: !!item.is_exact_cost
+          isExactCost: !!item.is_exact_cost,
+          start: item.start ? String(item.start) : null,
+          end: item.end ? String(item.end) : null
         });
       }
     });
@@ -350,16 +366,18 @@ class PsegEnergyCard extends HTMLElement {
     const activeData = [];
     if (isGas) {
       rawHistory.slice(-12).forEach(item => {
-        const dKey = item.date || String(item.start || "");
+        const dKey = item.date || String(item.end || item.start || "");
         const itemData = historyMap.get(dKey);
         const val = itemData ? itemData.kwh : 0;
         activeData.push({
           date: dKey,
+          start: itemData ? itemData.start : null,
+          end: itemData ? itemData.end : null,
           kwh: val,
           returnKwh: 0,
           cost: itemData ? itemData.cost : null,
           returnCost: 0,
-          isExactCost: false,
+          isExactCost: itemData ? itemData.isExactCost : false,
           isMissing: false
         });
       });
@@ -470,26 +488,40 @@ class PsegEnergyCard extends HTMLElement {
     }
 
     // Single-unit string representations for header mini stats
-    const rawLatestCost = parseFloat(entity.attributes.latest_cost) || ((lastValidPoint.kwh || 0) * rate);
+    const hasGasCost = isGas && (
+      activeData.some(d => d.cost != null && !isNaN(d.cost)) ||
+      (entity.attributes.latest_cost != null && !isNaN(parseFloat(entity.attributes.latest_cost)))
+    );
+    const showDollars = isDollars && (!isGas || hasGasCost);
+    const rawLatestCost = isGas
+      ? (lastValidPoint.cost != null ? lastValidPoint.cost : (parseFloat(entity.attributes.latest_cost) || 0))
+      : (parseFloat(entity.attributes.latest_cost) || ((lastValidPoint.kwh || 0) * rate));
     const latestRetCost = lastValidPoint.returnCost || ((lastValidPoint.returnKwh || 0) * rate);
     const latestCost = useNetMetrics ? (rawLatestCost - latestRetCost) : rawLatestCost;
-    const latestDisplay = (isDollars && !isGas) ? latestCost.toFixed(2) : latestKwh.toFixed(2);
-    const avgCost = validPoints.reduce((acc, c) => {
-      const cCost = (c.cost != null && c.cost > 0) ? c.cost : ((c.kwh || 0) * rate);
-      const rCost = c.returnCost || ((c.returnKwh || 0) * rate);
-      return acc + (useNetMetrics ? (cCost - rCost) : cCost);
-    }, 0) / count;
-    const avgDisplay = (isDollars && !isGas) ? avgCost.toFixed(2) : avgKwh.toFixed(2);
-    const projDisplay = (isDollars && !isGas)
-      ? `${Math.round(projKwh * rate)}`
+    const latestDisplay = showDollars ? latestCost.toFixed(2) : latestKwh.toFixed(2);
+    const gasCostPoints = isGas ? validPoints.filter(c => c.cost != null && !isNaN(c.cost)) : validPoints;
+    const avgCost = isGas
+      ? (gasCostPoints.length > 0 ? gasCostPoints.reduce((acc, c) => acc + c.cost, 0) / gasCostPoints.length : 0)
+      : (validPoints.reduce((acc, c) => {
+          const cCost = (c.cost != null && c.cost > 0) ? c.cost : ((c.kwh || 0) * rate);
+          const rCost = c.returnCost || ((c.returnKwh || 0) * rate);
+          return acc + (useNetMetrics ? (cCost - rCost) : cCost);
+        }, 0) / count);
+    const avgDisplay = showDollars ? avgCost.toFixed(2) : avgKwh.toFixed(2);
+    const projDisplay = showDollars
+      ? `${Math.round(isGas ? avgCost : (projKwh * rate))}`
       : `${Math.round(projKwh)}`;
-    const unitLabel = isGas ? "CCF" : (isDollars ? "$" : "kWh");
+    const unitLabel = showDollars ? "$" : (isGas ? "CCF" : "kWh");
     const avgLabel = isGas ? "Avg (Period)" : `Avg (${daysToShow}d)`;
     const projLabel = isGas ? "Avg (Bill)" : "Proj (Cycle)";
     const rateDisplay = rate.toFixed(2);
 
     // Build bars
-    const maxPos = Math.max(...validPoints.map(d => (hasReturn && solarView === "net") ? Math.max(0, (d.kwh || 0) - (d.returnKwh || 0)) : (d.kwh || 0)), isGas ? 1 : 6);
+    const gasBarValue = (d) => (showDollars && d.cost != null ? d.cost : (d.kwh || 0));
+    const maxPos = Math.max(
+      ...validPoints.map(d => isGas ? gasBarValue(d) : ((hasReturn && solarView === "net") ? Math.max(0, (d.kwh || 0) - (d.returnKwh || 0)) : (d.kwh || 0))),
+      isGas ? 1 : 6
+    );
     const maxNeg = hasReturn ? Math.max(...validPoints.map(d => solarView === "net" ? Math.max(0, (d.returnKwh || 0) - (d.kwh || 0)) : (d.returnKwh || 0)), 1) : 0;
     const maxSplit = Math.max(maxPos, maxNeg);
 
@@ -521,17 +553,28 @@ class PsegEnergyCard extends HTMLElement {
         `;
       }
 
-      const displayMetric = (hasReturn && solarView === "net") ? (kwh - retKwh) : kwh;
+      const displayMetric = isGas ? gasBarValue(item) : ((hasReturn && solarView === "net") ? (kwh - retKwh) : kwh);
       const heightPct = item.isMissing ? 4 : Math.min(Math.max((Math.abs(displayMetric) / maxPos) * 100, 16), 100);
-      const barValText = item.isMissing ? "-" : (isGas ? (displayMetric < 10 ? displayMetric.toFixed(1) : `${Math.round(displayMetric)}`) : this.formatBarVal({ ...item, kwh: displayMetric }, isDollars, rate));
+      const barValText = item.isMissing
+        ? "-"
+        : (isGas
+          ? (showDollars
+            ? (item.cost != null ? (item.cost < 10 ? `$${item.cost.toFixed(1)}` : `$${Math.round(item.cost)}`) : "-")
+            : (displayMetric < 10 ? displayMetric.toFixed(1) : `${Math.round(displayMetric)}`))
+          : this.formatBarVal({ ...item, kwh: displayMetric }, isDollars, rate));
+      const colorAvg = (isGas && showDollars) ? avgCost : avgKwh;
       const barBg = item.isMissing
         ? "rgba(255, 255, 255, 0.12)"
-        : (displayMetric < 0 ? "linear-gradient(180deg, rgba(6, 182, 212, 0.85) 0%, rgba(14, 116, 144, 0.65) 100%)" : this.getBarColor(displayMetric, avgKwh));
+        : (displayMetric < 0 ? "linear-gradient(180deg, rgba(6, 182, 212, 0.85) 0%, rgba(14, 116, 144, 0.65) 100%)" : this.getBarColor(displayMetric, colorAvg));
       const fitsInside = heightPct >= 32;
       const dayCostText = (item.cost != null && item.cost > 0) ? `$${item.cost.toFixed(2)}` : `$${(kwh * rate).toFixed(2)}`;
+      const gasPeriodLabel = (item.start && item.end) ? `${item.start} to ${item.end}` : item.date;
+      const gasTitle = item.cost != null
+        ? `${gasPeriodLabel}: ${kwh} CCF • $${item.cost.toFixed(2)}`
+        : `${gasPeriodLabel}: ${kwh} CCF`;
       const barTitle = item.isMissing
         ? `${item.date}: No Data`
-        : (isGas ? `${item.date}: ${kwh} CCF` : `${item.date}: ${kwh} kWh • ${dayCostText}`);
+        : (isGas ? gasTitle : `${item.date}: ${kwh} kWh • ${dayCostText}`);
 
       return `
         <div class="bar-col ${isLatest ? 'is-latest' : ''} ${item.isMissing ? 'is-missing' : ''}" title="${escapeHtml(barTitle)}">
@@ -815,7 +858,7 @@ class PsegEnergyCard extends HTMLElement {
         <!-- Row 1: Left Meta + Right Single-Line Mini Stats -->
         <div class="top-row">
           <div class="meta-col">
-            <span class="meta-date" title="${escapeHtml(nextUpdateTooltip || `As of ${asOfDateStr}`)}">As of ${escapeHtml(asOfDateStr)}</span>
+            <span class="meta-date" title="${escapeHtml(isGas ? `Monthly billing period ending ${asOfDateStr} (updates once per billing cycle)` : (nextUpdateTooltip || `As of ${asOfDateStr}`))}">${isGas ? `Monthly • ${escapeHtml(asOfDateStr)}` : `As of ${escapeHtml(asOfDateStr)}`}</span>
             <span class="meta-meter">${escapeHtml(meterText)}${escapeHtml(nextUpdateInline)}</span>
           </div>
 

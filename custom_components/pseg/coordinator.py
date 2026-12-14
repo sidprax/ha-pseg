@@ -187,7 +187,10 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     @property
     def has_gas_service(self) -> bool:
         """Return whether service discovery found gas."""
-        return any(service.get("type_id") == SERVICE_TYPE_GAS for service in self.discovered_services)
+        return any(
+            service.get("type_id") == SERVICE_TYPE_GAS
+            for service in getattr(self, "discovered_services", ())
+        )
 
     @property
     def has_gas_cost(self) -> bool:
@@ -201,6 +204,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             isinstance(records, list)
             and any(isinstance(r, dict) and r.get("cost") is not None for r in records)
         )
+
+    async def async_force_refresh(self) -> None:
+        """Trigger an immediate refresh of both electric and gas data."""
+        self._last_gas_attempt = None
+        await self.async_request_refresh()
 
     def _dismiss_auth_issues(self) -> None:
         """Dismiss persistent notification and repairs issue once authenticated."""
@@ -1290,7 +1298,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             start_dt = now - timedelta(days=730)
             start_date_str = start_dt.strftime("%Y-%m-%d")
         elif hasattr(start_date, "strftime"):
-            start_date_str = start_dt.strftime("%Y-%m-%d")
+            start_date_str = start_date.strftime("%Y-%m-%d")
         else:
             start_date_str = str(start_date).strip()
 
@@ -1373,6 +1381,32 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         ]
         if return_records:
             await self.async_record_return_statistics(return_records, is_backfill=True)
+
+        # Also backfill Natural Gas billing periods across the requested window
+        if self.has_gas_service:
+            try:
+                parsed_start = datetime.strptime(start_date_str, "%Y-%m-%d").date()
+                span_days = max(0, (now.date() - parsed_start).days)
+                months_back = max(13, min(36, (span_days // 30) + 2))
+            except ValueError:
+                months_back = 25
+            try:
+                gas_records = await self.hass.async_add_executor_job(
+                    self.client.fetch_gas_data, months_back
+                )
+                if gas_records:
+                    self._gas_data = gas_records
+                    self._last_gas_attempt = dt_util.utcnow()
+                    await self.async_record_gas_statistics(gas_records)
+                    if self._last_valid_data is not None:
+                        self._last_valid_data["gas"] = gas_records
+                    _LOGGER.info(
+                        "Completed PSE&G gas backfill: %d billing periods imported (months_back=%d)",
+                        len(gas_records),
+                        months_back,
+                    )
+            except Exception as gas_err:  # noqa: BLE001
+                _LOGGER.warning("Could not backfill PSE&G gas history: %s", gas_err)
 
         # Update coordinator state if backfill includes latest readings
         latest_record = records[-1]
