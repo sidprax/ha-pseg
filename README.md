@@ -159,7 +159,7 @@ To backfill historical usage data from the PSE&G portal into Home Assistant Long
 
 1. In Home Assistant, navigate to **Developer Tools** > **Actions** (or **Services**).
 2. Select the `pseg.backfill_history` action.
-3. (Optional) Provide a `start_date` and `end_date` (format: `YYYY-MM-DD`). If omitted, it defaults to backfilling the last 2 years of daily data up to today.
+3. (Optional) Provide a `start_date` and `end_date` (format: `YYYY-MM-DD`). If omitted, it defaults to backfilling the last 2 years of daily electricity data (and up to 36 months of monthly Natural Gas billing periods when gas is discovered) up to today.
 4. Click **Perform action**.
 
 Example action YAML:
@@ -178,6 +178,13 @@ The integration registers `pseg-energy-card` automatically. Add it to any dashbo
 ```yaml
 type: custom:pseg-energy-card
 entity: sensor.pseg_electricity_consumption
+```
+
+For a separate Natural Gas card (automatically switches to `Monthly • MM/DD` billing periods in CCF and supports the `$` toggle when gas cost is available):
+
+```yaml
+type: custom:pseg-energy-card
+entity: sensor.pseg_gas_consumption
 ```
 
 ### Options
@@ -202,7 +209,7 @@ entity: sensor.pseg_electricity_consumption
 - `sensor.pseg_latest_reading_date`: Date of the most recent recorded reading
 - `sensor.pseg_outdoor_temperature`: Recorded low, average, and high temperatures
 - `sensor.pseg_next_update`: Timestamp of the next scheduled polling attempt
-- `button.pseg_refresh_data`: Button to trigger an immediate portal sync
+- `button.pseg_refresh_data`: Button to trigger an immediate portal sync (including bypassing the 24-hour gas polling throttle)
 
 ## Reporting a Problem
 
