@@ -63,6 +63,7 @@ def setup_coordinator(monkeypatch, recorder=None):
     hass.config.time_zone = "America/New_York"
     coordinator = object.__new__(PsegDataUpdateCoordinator)
     coordinator.hass = hass
+    coordinator.discovered_services = []
     monkeypatch.setattr(coordinator_module, "get_instance", lambda _hass: recorder)
     monkeypatch.setattr(
         coordinator_module,

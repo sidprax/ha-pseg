@@ -189,7 +189,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         """Return whether service discovery found gas."""
         return any(
             service.get("type_id") == SERVICE_TYPE_GAS
-            for service in getattr(self, "discovered_services", ())
+            for service in self.discovered_services
         )
 
     @property

@@ -136,7 +136,7 @@
           "keep_alive": "Keep Session Alive"
         },
         "data_description": {
-          "gas_rate": "Optional override in $/CCF for gas cost tracking. Primary PSE&G accounts automatically use portal Dollar ($) billing data when available; invited secondary MyMeter accounts without billing access can set a blended $/CCF rate here to publish pseg:gas_cost and sensor.pseg_gas_cost.",
+          "gas_rate": "Optional fallback in $/CCF for gas cost tracking when MyMeter does not provide portal Dollar ($) billing data (for example on invited secondary accounts without billing access). Primary PSE&G accounts automatically use portal Dollar ($) figures when available.",
           "gas_monthly_charge": "Optional fixed monthly gas service charge in $/month added to Custom Gas Rate and prorated by billing-period days (period_days / 30). Useful for utilities with a fixed monthly meter charge (e.g. ~$8.05/month on PSE&G NJ RSG).",
           "keep_alive": "Sends a small request to MyMeter every 4 to 5 minutes so the session doesn't time out between updates (it ends after about 10 minutes without requests). Needed for browser session cookies; with the companion add-on, an expired session is signed in again automatically instead."
         }

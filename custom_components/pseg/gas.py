@@ -190,10 +190,20 @@ def calculate_gas_cost(
 ) -> tuple[float | None, bool]:
     """Return (cost_usd, is_exact_portal_cost) for a gas billing period.
 
-    When gas_rate is configured, computes ccf * gas_rate plus any optional
-    gas_monthly_charge prorated by (billing_period_days / 30.0). Otherwise
-    falls back to exact portal dollar amounts when present on the record.
+    Uses exact portal dollar amounts when present on the record. Falls back to
+    ``ccf * gas_rate`` plus any optional ``gas_monthly_charge`` prorated by
+    ``billing_period_days / 30.0`` when portal dollar data is unavailable
+    (for example on invited secondary accounts without billing access).
     """
+    portal_cost = record.get("cost")
+    if portal_cost is not None and not isinstance(portal_cost, bool):
+        try:
+            parsed = float(portal_cost)
+        except (TypeError, ValueError):
+            parsed = math.nan
+        if math.isfinite(parsed):
+            return round(parsed, decimals), bool(record.get("is_exact_cost"))
+
     if gas_rate is not None:
         ccf = record.get("ccf")
         if ccf is None or isinstance(ccf, bool):
@@ -215,16 +225,7 @@ def calculate_gas_cost(
             total += gas_monthly_charge * (days / 30.0)
         return round(total, decimals), False
 
-    portal_cost = record.get("cost")
-    if portal_cost is None or isinstance(portal_cost, bool):
-        return None, False
-    try:
-        parsed = float(portal_cost)
-    except (TypeError, ValueError):
-        return None, False
-    if not math.isfinite(parsed):
-        return None, False
-    return round(parsed, decimals), bool(record.get("is_exact_cost"))
+    return None, False
 
 
 def attach_gas_costs(

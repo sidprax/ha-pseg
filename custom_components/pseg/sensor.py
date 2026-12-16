@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
+import math
 from typing import Any, Dict, Optional
 
 from homeassistant.components.sensor import (
@@ -377,23 +378,37 @@ class PsegGasCostSensor(PsegBaseSensor):
         latest = records[-1]
         rate = getattr(self.coordinator, "gas_rate", None)
         monthly_charge = getattr(self.coordinator, "gas_monthly_charge", None)
-        if rate is not None:
-            is_exact = False
-            rate_applied: float | None = rate
-            rate_source = "user_configured"
-        else:
+        portal_cost = latest.get("cost")
+        has_portal_cost = False
+        parsed_portal_cost: float | None = None
+        if portal_cost is not None and not isinstance(portal_cost, bool):
+            try:
+                parsed = float(portal_cost)
+                if math.isfinite(parsed):
+                    has_portal_cost = True
+                    parsed_portal_cost = parsed
+            except (TypeError, ValueError):
+                pass
+        if has_portal_cost:
             is_exact = bool(latest.get("is_exact_cost"))
-            portal_cost = latest.get("cost")
             ccf = latest.get("ccf")
-            rate_applied = None
-            if portal_cost is not None and ccf:
+            rate_applied: float | None = None
+            if parsed_portal_cost is not None and ccf:
                 try:
                     ccf_val = float(ccf)
                     if ccf_val > 0:
-                        rate_applied = round(float(portal_cost) / ccf_val, 4)
+                        rate_applied = round(parsed_portal_cost / ccf_val, 4)
                 except (TypeError, ValueError):
                     rate_applied = None
             rate_source = "portal" if is_exact else "none"
+        elif rate is not None:
+            is_exact = False
+            rate_applied = rate
+            rate_source = "user_configured"
+        else:
+            is_exact = False
+            rate_applied = None
+            rate_source = "none"
         attrs: dict[str, Any] = {
             "period_start": latest.get("start"),
             "period_end": latest.get("end"),
@@ -406,7 +421,7 @@ class PsegGasCostSensor(PsegBaseSensor):
             "estimated": not is_exact,
         }
         if (
-            rate is not None
+            rate_source == "user_configured"
             and isinstance(monthly_charge, (int, float))
             and not isinstance(monthly_charge, bool)
             and monthly_charge > 0
