@@ -700,6 +700,7 @@ class PsegClient:
             if dollar_usage_type:
                 try:
                     dollar_chart_data = {**chart_data, "UsageType": dollar_usage_type}
+                    switched_usage_type = True
                     dollar_post = self.session.post(
                         f"{self.base_url}/Dashboard/Chart",
                         data=dollar_chart_data,
@@ -707,7 +708,6 @@ class PsegClient:
                         timeout=25,
                     )
                     if dollar_post.status_code < 400 and not is_login_url(dollar_post.url):
-                        switched_usage_type = True
                         dollar_resp = self.session.get(
                             f"{self.base_url}/Dashboard/ChartData",
                             params={"_": int(time.time() * 1000)},

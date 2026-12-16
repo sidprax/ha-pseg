@@ -857,14 +857,42 @@ def test_fetch_gas_data_keeps_ccf_when_dollar_fetch_fails():
             side_effect=[
                 portal_response(chart_html_with_dollar),
                 requests.ConnectionError("dollar chart timeout"),
+                portal_response(),
             ],
-        ),
+        ) as post,
     ):
         records = client.fetch_gas_data()
 
     assert [r["ccf"] for r in records] == [120.5, 0.0]
     assert all("cost" not in r for r in records)
+    assert post.call_args_list[-1].kwargs["data"]["UsageType"] == "1"
     assert get.call_args_list[-1].kwargs["params"] == {"ServiceType": 1}
+
+
+def test_portal_cost_takes_precedence_over_custom_gas_rate():
+    coordinator = MagicMock()
+    coordinator.gas_rate = 1.056
+    coordinator.gas_monthly_charge = 8.05
+    coordinator.data = {
+        "gas": [{
+            "start": date(2026, 10, 29),
+            "end": date(2026, 11, 30),
+            "ccf": 89.73,
+            "cost": 99.91,
+            "is_exact_cost": True,
+            "meter": "fake meter",
+        }]
+    }
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    sensor = PsegGasCostSensor(coordinator, entry)
+
+    assert sensor.native_value == 99.91
+    attrs = sensor.extra_state_attributes
+    assert attrs["rate_source"] == "portal"
+    assert attrs["is_exact_portal_cost"] is True
+    assert attrs["estimated"] is False
+    assert "monthly_base_charge" not in attrs
 
 
 def test_gas_cost_statistics_use_portal_dollars_without_custom_rate():
