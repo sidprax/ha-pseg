@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, time, timedelta
 import logging
+import math
 import random
 from typing import Any, Dict, Optional
 
@@ -34,6 +35,8 @@ from .const import (
     CONF_AUTH_TYPE,
     CONF_COOKIE,
     CONF_ELECTRIC_RATE,
+    CONF_GAS_MONTHLY_CHARGE,
+    CONF_GAS_RATE,
     CONF_KEEP_ALIVE,
     CONF_PASSWORD,
     CONF_USERNAME,
@@ -45,6 +48,7 @@ from .const import (
     KEEPALIVE_MIN_SECONDS,
     SERVICE_TYPE_GAS,
 )
+from .gas import calculate_gas_cost
 from .pseg_client import PORTAL_TIMEZONE, PsegAuthError, PsegClient, PsegConnectionError
 from .util import get_valid_auth_server_url, is_valid_auth_server_url, sanitize_url_for_logging
 
@@ -137,6 +141,37 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self.rate_7d_avg: Optional[float] = None
         self.days_used_for_rate: int = 0
 
+        # Optional user-configured gas rate ($/CCF) for pseg:gas_cost statistics
+        raw_gas_rate = None
+        if config_entry and config_entry.options.get(CONF_GAS_RATE) is not None:
+            raw_gas_rate = config_entry.options.get(CONF_GAS_RATE)
+        elif entry_data.get(CONF_GAS_RATE) is not None:
+            raw_gas_rate = entry_data.get(CONF_GAS_RATE)
+
+        self.gas_rate: float | None = None
+        if raw_gas_rate is not None and not isinstance(raw_gas_rate, bool):
+            try:
+                parsed_gas_rate = float(raw_gas_rate)
+                if math.isfinite(parsed_gas_rate) and parsed_gas_rate > 0:
+                    self.gas_rate = parsed_gas_rate
+            except (ValueError, TypeError):
+                self.gas_rate = None
+
+        raw_gas_monthly = None
+        if config_entry and config_entry.options.get(CONF_GAS_MONTHLY_CHARGE) is not None:
+            raw_gas_monthly = config_entry.options.get(CONF_GAS_MONTHLY_CHARGE)
+        elif entry_data.get(CONF_GAS_MONTHLY_CHARGE) is not None:
+            raw_gas_monthly = entry_data.get(CONF_GAS_MONTHLY_CHARGE)
+
+        self.gas_monthly_charge: float | None = None
+        if raw_gas_monthly is not None and not isinstance(raw_gas_monthly, bool):
+            try:
+                parsed_gas_monthly = float(raw_gas_monthly)
+                if math.isfinite(parsed_gas_monthly) and parsed_gas_monthly > 0:
+                    self.gas_monthly_charge = parsed_gas_monthly
+            except (ValueError, TypeError):
+                self.gas_monthly_charge = None
+
         super().__init__(
             hass,
             _LOGGER,
@@ -153,6 +188,19 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     def has_gas_service(self) -> bool:
         """Return whether service discovery found gas."""
         return any(service.get("type_id") == SERVICE_TYPE_GAS for service in self.discovered_services)
+
+    @property
+    def has_gas_cost(self) -> bool:
+        """Return whether gas cost is available from a custom rate or portal dollar data."""
+        if self.gas_rate is not None:
+            return True
+        records = self._gas_data
+        if not records and isinstance(self.data, dict):
+            records = self.data.get("gas")
+        return bool(
+            isinstance(records, list)
+            and any(isinstance(r, dict) and r.get("cost") is not None for r in records)
+        )
 
     def _dismiss_auth_issues(self) -> None:
         """Dismiss persistent notification and repairs issue once authenticated."""
@@ -790,38 +838,15 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Could not record gas statistics into LTS: %s", err)
 
-    async def async_record_gas_statistics(
-        self, records: list[dict[str, Any]]
+    async def _async_import_gas_series(
+        self,
+        statistic_id: str,
+        metadata: StatisticMetaData,
+        points: list[tuple[datetime, float]],
     ) -> None:
-        """Import gas billing periods into Home Assistant external statistics."""
-        if not records:
-            return
-
-        normalized = []
-        for record in records:
-            period_end = record.get("end")
-            if isinstance(period_end, datetime):
-                local_date = period_end.date()
-            elif isinstance(period_end, date):
-                local_date = period_end
-            else:
-                continue
-            try:
-                ccf = float(record["ccf"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            start_utc = datetime.combine(
-                local_date, time.min, tzinfo=PORTAL_TIMEZONE
-            ).astimezone(dt_util.UTC)
-            normalized.append({"start": start_utc, "ccf": ccf})
-
-        if not normalized:
-            return
-
-        normalized.sort(key=lambda item: item["start"])
-        statistic_id = f"{DOMAIN}:gas_consumption"
+        """Import a sorted gas statistic series, continuing from the prior stored sum."""
         baseline_sum = 0.0
-        first_start = normalized[0]["start"]
+        first_start = points[0][0]
         last_stats = await get_instance(self.hass).async_add_executor_job(
             get_last_statistics,
             self.hass,
@@ -844,25 +869,14 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         if previous:
             baseline_sum = max(previous, key=lambda item: item[0])[1]
 
-        metadata: StatisticMetaData = {
-            "has_mean": False,
-            "has_sum": True,
-            "mean_type": 0,
-            "unit_class": "volume",
-            "name": "PSE&G Gas Consumption",
-            "source": DOMAIN,
-            "statistic_id": statistic_id,
-            "unit_of_measurement": "CCF",
-        }
         statistics: list[StatisticData] = []
         running_sum = baseline_sum
-        for item in normalized:
-            ccf = item["ccf"]
-            running_sum += ccf
+        for start_utc, value in points:
+            running_sum += value
             statistics.append(
                 StatisticData(
-                    start=item["start"],
-                    state=ccf,
+                    start=start_utc,
+                    state=value,
                     sum=round(running_sum, 4),
                 )
             )
@@ -875,6 +889,78 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             statistics[0]["start"].isoformat(),
             statistics[-1]["start"].isoformat(),
         )
+
+    async def async_record_gas_statistics(
+        self, records: list[dict[str, Any]]
+    ) -> None:
+        """Import gas billing periods into Home Assistant external statistics."""
+        if not records:
+            return
+
+        normalized = []
+        for record in records:
+            period_end = record.get("end")
+            if isinstance(period_end, datetime):
+                local_date = period_end.date()
+            elif isinstance(period_end, date):
+                local_date = period_end
+            else:
+                continue
+            try:
+                ccf = float(record["ccf"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            resolved_cost, _ = calculate_gas_cost(
+                record,
+                self.gas_rate,
+                self.gas_monthly_charge,
+                decimals=4,
+            )
+            start_utc = datetime.combine(
+                local_date, time.min, tzinfo=PORTAL_TIMEZONE
+            ).astimezone(dt_util.UTC)
+            normalized.append({"start": start_utc, "ccf": ccf, "cost": resolved_cost})
+
+        if not normalized:
+            return
+
+        normalized.sort(key=lambda item: item["start"])
+        consumption_id = f"{DOMAIN}:gas_consumption"
+        consumption_meta: StatisticMetaData = {
+            "has_mean": False,
+            "has_sum": True,
+            "mean_type": 0,
+            "unit_class": "volume",
+            "name": "PSE&G Gas Consumption",
+            "source": DOMAIN,
+            "statistic_id": consumption_id,
+            "unit_of_measurement": "CCF",
+        }
+        await self._async_import_gas_series(
+            consumption_id,
+            consumption_meta,
+            [(item["start"], item["ccf"]) for item in normalized],
+        )
+
+        cost_points: list[tuple[datetime, float]] = [
+            (item["start"], item["cost"])
+            for item in normalized
+            if item["cost"] is not None
+        ]
+
+        if cost_points:
+            cost_id = f"{DOMAIN}:gas_cost"
+            cost_meta: StatisticMetaData = {
+                "has_mean": False,
+                "has_sum": True,
+                "mean_type": 0,
+                "unit_class": None,
+                "name": "PSE&G Gas Cost",
+                "source": DOMAIN,
+                "statistic_id": cost_id,
+                "unit_of_measurement": "USD",
+            }
+            await self._async_import_gas_series(cost_id, cost_meta, cost_points)
 
     async def async_record_statistics(
         self,

@@ -19,7 +19,12 @@ import requests
 
 from .const import DEFAULT_ELECTRIC_RATE, DEFAULT_PORTAL_URL, PORTAL_SERVICE_TYPES, SERVICE_TYPE_GAS
 from .discovery import parse_meters, parse_services
-from .gas import parse_gas_data
+from .gas import (
+    attach_gas_costs,
+    parse_gas_cost_data,
+    parse_gas_data,
+    parse_gas_dollar_usage_type,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -647,16 +652,21 @@ class PsegClient:
                 "ChartComparison3": "0",
                 "ChartComparison4": "0",
             }
+            switched_usage_type = False
             try:
-                response = self.session.post(
+                chart_resp = self.session.post(
                     f"{self.base_url}/Dashboard/Chart",
                     data=chart_data,
                     headers=headers,
                     timeout=25,
                 )
-                if response.status_code in (401, 403) or is_login_url(response.url):
+                if chart_resp.status_code in (401, 403) or is_login_url(chart_resp.url):
                     raise PsegAuthError("Session expired while requesting gas chart data")
-                response.raise_for_status()
+                chart_resp.raise_for_status()
+                try:
+                    chart_json = chart_resp.json()
+                except ValueError:
+                    chart_json = None
                 response = self.session.get(
                     f"{self.base_url}/Dashboard/ChartData",
                     params={"_": int(time.time() * 1000)},
@@ -685,6 +695,45 @@ class PsegClient:
                 raise PsegConnectionError(f"Could not parse gas chart data: {err}") from err
             if not records:
                 raise PsegConnectionError("No gas billing-period readings returned from MyMeter")
+
+            dollar_usage_type = parse_gas_dollar_usage_type(chart_json)
+            if dollar_usage_type:
+                try:
+                    dollar_chart_data = {**chart_data, "UsageType": dollar_usage_type}
+                    dollar_post = self.session.post(
+                        f"{self.base_url}/Dashboard/Chart",
+                        data=dollar_chart_data,
+                        headers=headers,
+                        timeout=25,
+                    )
+                    if dollar_post.status_code < 400 and not is_login_url(dollar_post.url):
+                        switched_usage_type = True
+                        dollar_resp = self.session.get(
+                            f"{self.base_url}/Dashboard/ChartData",
+                            params={"_": int(time.time() * 1000)},
+                            headers=headers,
+                            timeout=25,
+                        )
+                        if dollar_resp.status_code < 400 and not is_login_url(dollar_resp.url):
+                            cost_by_period = parse_gas_cost_data(
+                                dollar_resp.json(),
+                                meter=records[-1].get("meter"),
+                            )
+                            records = attach_gas_costs(records, cost_by_period)
+                except (requests.RequestException, ValueError, TypeError) as err:
+                    _LOGGER.warning("Could not fetch PSE&G gas dollar chart data: %s", err)
+                finally:
+                    if switched_usage_type:
+                        try:
+                            self.session.post(
+                                f"{self.base_url}/Dashboard/Chart",
+                                data=chart_data,
+                                headers=headers,
+                                timeout=25,
+                            )
+                        except requests.RequestException as err:
+                            _LOGGER.warning("Could not restore gas UsageType to CCF: %s", err)
+
             return records
         finally:
             try:

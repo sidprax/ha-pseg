@@ -17,8 +17,8 @@ Includes a built-in Lovelace card with 7-day and 14-day history views, solar spl
 - **Daily Smart Meter Readings**: Captures daily electricity usage (`sensor.pseg_electricity_consumption`). On PSE&G NJ accounts that also have gas, the electric service is selected before each fetch, so viewing gas in the browser does not change what the integration reads.
 - **Actual & Estimated Cost Tracking**: Queries actual dollar billing from the portal alongside kWh consumption (`sensor.pseg_electricity_cost`), exposing both exact portal billing and derived estimates.
 - **Dynamic 7-Day Average Rate Derivation**: Automatically calculates your effective electric rate (`$/kWh`) from the weighted average of the latest 7 days where both actual cost and kWh are reported by the portal. You can also supply a custom fixed rate in integration options as an override, or fall back to the default rate (`$0.247/kWh`).
-- **Natural Gas (NJ)**: On accounts that also have gas, reads the monthly gas billing periods in CCF (`sensor.pseg_gas_consumption`, statistic `pseg:gas_consumption`). See [Natural Gas (NJ)](#natural-gas-nj).
-- **Home Assistant Energy Dashboard**: Native Long-Term Statistics (LTS) support for electricity consumption and cost tracking, and for gas consumption.
+- **Natural Gas (NJ)**: On accounts that also have gas, reads the monthly gas billing periods in CCF (`sensor.pseg_gas_consumption`, statistic `pseg:gas_consumption`) and tracks gas billing costs (`sensor.pseg_gas_cost`, statistic `pseg:gas_cost`) using portal Dollar (`$`) data when available or an optional custom gas rate (`$/CCF`) in options. See [Natural Gas (NJ)](#natural-gas-nj).
+- **Home Assistant Energy Dashboard**: Native Long-Term Statistics (LTS) support for electricity consumption and cost tracking, and for gas consumption and optional cost tracking.
 - **Historical Backfill**: Built-in action (`pseg.backfill_history`) to backfill up to 2 years of historical daily usage and billing cost directly into Home Assistant Energy statistics.
 - **Outdoor Temperature**: Records daily low, average, and high temperatures reported alongside meter readings (`sensor.pseg_outdoor_temperature`).
 - **14-Day History**: Provides 14 days of interval usage and cost data in entity state attributes for local charting.
@@ -147,7 +147,9 @@ The Energy Dashboard will automatically display your electric usage (and solar g
 
 ### Natural Gas (NJ)
 
-For New Jersey accounts where Natural Gas is discovered, the integration exposes monthly billing reads in CCF. Each reading covers about 30 days and typically lags by about one month. Add `pseg:gas_consumption` as a gas source in the Energy Dashboard. Gas cost support is not available yet.
+For New Jersey accounts where Natural Gas is discovered, the integration exposes monthly billing reads in CCF. Each reading covers about 30 days and typically lags by about one month. Add `pseg:gas_consumption` as a gas source in the Energy Dashboard.
+
+For gas cost tracking (`pseg:gas_cost` and `sensor.pseg_gas_cost`), primary PSE&G accounts that expose **Dollar ($)** (`UsageType=3`) in the MyMeter Natural Gas chart automatically publish billing-period dollar amounts from the portal (note: MyMeter's billing-view dollar figures exclude tax). Invited secondary MyMeter accounts without billing access only receive CCF from the portal; open **Settings** > **Devices & Services** > **PSE&G Energy** > **Configure** and set **Custom Gas Rate ($/CCF)** (and optionally **Gas Monthly Base Charge ($/month)**, prorated by billing-period days) to publish estimated `pseg:gas_cost` statistics (or to override portal figures). Select `pseg:gas_cost` under **Track costs** > **Use an entity tracking the total costs** in the Energy Dashboard.
 
 Each period appears on its end date, so each month shows the period that ends in it, as on MyMeter. If you used the earlier gas test version, delete `pseg:gas_consumption` once in **Developer Tools** > **Statistics** and reload the integration after updating and restarting Home Assistant.
 
@@ -194,6 +196,8 @@ entity: sensor.pseg_electricity_consumption
 
 - `sensor.pseg_electricity_consumption`: Latest daily electric usage in kWh (contains `history_14d` and daily stats)
 - `sensor.pseg_electricity_cost`: Latest daily electricity cost in USD (with `rate_applied`, `rate_source`, `rate_7d_avg`, and `is_exact_portal_cost` attributes)
+- `sensor.pseg_gas_consumption`: Latest monthly natural gas billing-period usage in CCF (created when gas service is discovered)
+- `sensor.pseg_gas_cost`: Latest monthly natural gas billing-period cost in USD (created when gas service is discovered and either portal Dollar (`$`) data or a custom gas rate is available)
 - `sensor.pseg_meter_id`: Meter serial number and service classification
 - `sensor.pseg_latest_reading_date`: Date of the most recent recorded reading
 - `sensor.pseg_outdoor_temperature`: Recorded low, average, and high temperatures

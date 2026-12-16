@@ -12,9 +12,14 @@ import requests
 
 import tests.conftest  # noqa: F401
 from custom_components.pseg import coordinator as coordinator_module
-from custom_components.pseg.const import DOMAIN
+from custom_components.pseg.const import CONF_GAS_RATE, DOMAIN
 from custom_components.pseg.coordinator import PsegDataUpdateCoordinator
-from custom_components.pseg.gas import parse_gas_data
+from custom_components.pseg.gas import (
+    attach_gas_costs,
+    parse_gas_cost_data,
+    parse_gas_data,
+    parse_gas_dollar_usage_type,
+)
 from custom_components.pseg.pseg_client import (
     PsegAuthError,
     PsegClient,
@@ -22,6 +27,7 @@ from custom_components.pseg.pseg_client import (
 )
 from custom_components.pseg.sensor import (
     PsegGasConsumptionSensor,
+    PsegGasCostSensor,
     async_setup_entry,
 )
 
@@ -537,3 +543,427 @@ def test_late_gas_sensor_is_added_once_by_coordinator_listener():
 
     gas_entities = [entity for entity in entities if isinstance(entity, PsegGasConsumptionSensor)]
     assert len(gas_entities) == 1
+
+
+def import_all_gas_statistics(records, existing, *, gas_rate):
+    """Run gas import with a configured gas rate and collect all written series."""
+    entry = MagicMock()
+    entry.options = {CONF_GAS_RATE: gas_rate} if gas_rate is not None else {}
+    coordinator = PsegDataUpdateCoordinator(MagicMock(), MagicMock(), {}, config_entry=entry)
+    recorder = MagicMock()
+
+    async def execute(func, *args):
+        return func(*args)
+
+    recorder.async_add_executor_job = execute
+    imported: dict[str, tuple[dict, list]] = {}
+    dt_util = MagicMock()
+    dt_util.UTC = UTC
+    dt_util.as_utc.side_effect = lambda value: value.astimezone(UTC)
+
+    def fake_last_stats(hass, num, stat_id, convert, types):
+        return {stat_id: list(existing.get(stat_id, []))}
+
+    def capture(hass, meta, stats):
+        imported[meta["statistic_id"]] = (dict(meta), list(stats))
+
+    with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
+        coordinator_module, "get_instance", return_value=recorder
+    ), patch.object(
+        coordinator_module, "get_last_statistics", side_effect=fake_last_stats
+    ), patch.object(
+        coordinator_module, "StatisticData", side_effect=lambda **kwargs: kwargs
+    ), patch.object(
+        coordinator_module, "async_add_external_statistics", side_effect=capture
+    ):
+        asyncio.run(coordinator.async_record_gas_statistics(records))
+    return coordinator, imported
+
+
+@pytest.mark.parametrize("bad_rate", [None, 0, -1.5, "abc", float("nan"), float("inf"), True])
+def test_gas_cost_statistics_not_written_without_valid_positive_rate(bad_rate):
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    coordinator, imported = import_all_gas_statistics(records, {}, gas_rate=bad_rate)
+
+    assert coordinator.gas_rate is None
+    assert list(imported) == ["pseg:gas_consumption"]
+
+
+def test_gas_cost_statistics_use_usd_metadata_and_previous_sum_baseline():
+    records = [
+        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
+    ]
+    existing = {
+        "pseg:gas_consumption": [
+            {"start": datetime(2026, 11, 1, 4, tzinfo=UTC), "sum": 500.0},
+        ],
+        "pseg:gas_cost": [
+            {"start": datetime(2026, 11, 1, 4, tzinfo=UTC), "sum": 750.0},
+        ],
+    }
+    coordinator, imported = import_all_gas_statistics(records, existing, gas_rate=1.5)
+
+    assert coordinator.gas_rate == 1.5
+    assert set(imported) == {"pseg:gas_consumption", "pseg:gas_cost"}
+    cost_meta, cost_rows = imported["pseg:gas_cost"]
+    assert cost_meta == {
+        "has_mean": False,
+        "has_sum": True,
+        "mean_type": 0,
+        "unit_class": None,
+        "name": "PSE&G Gas Cost",
+        "source": "pseg",
+        "statistic_id": "pseg:gas_cost",
+        "unit_of_measurement": "USD",
+    }
+    assert [row["start"] for row in cost_rows] == [
+        datetime(2026, 12, 1, 5, tzinfo=UTC),
+        datetime(2027, 1, 1, 5, tzinfo=UTC),
+    ]
+    assert [row["state"] for row in cost_rows] == [15.0, 30.0]
+    assert [row["sum"] for row in cost_rows] == [765.0, 795.0]
+
+
+def test_gas_cost_statistics_rechain_when_rate_or_usage_changes():
+    records = [
+        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
+    ]
+    existing = {
+        "pseg:gas_cost": [
+            {"start": datetime(2026, 11, 1, tzinfo=UTC), "sum": 100.0},
+        ],
+    }
+    _, first = import_all_gas_statistics(records, existing, gas_rate=1.5)
+    existing["pseg:gas_cost"].extend(first["pseg:gas_cost"][1])
+    _, updated = import_all_gas_statistics(records, existing, gas_rate=2.0)
+
+    assert [row["state"] for row in updated["pseg:gas_cost"][1]] == [20.0, 40.0]
+    assert [row["sum"] for row in updated["pseg:gas_cost"][1]] == [120.0, 160.0]
+
+
+def test_gas_cost_sensor_value_and_attributes():
+    coordinator = MagicMock()
+    coordinator.gas_rate = 1.45
+    coordinator.data = {
+        "gas": [{
+            "start": date(2026, 10, 29),
+            "end": date(2026, 11, 30),
+            "ccf": 89.73,
+            "meter": "fake meter",
+        }]
+    }
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    sensor = PsegGasCostSensor(coordinator, entry)
+
+    assert sensor.native_value == 130.11
+    assert sensor.extra_state_attributes == {
+        "period_start": date(2026, 10, 29),
+        "period_end": date(2026, 11, 30),
+        "meter": "fake meter",
+        "rate_applied": 1.45,
+        "rate_source": "user_configured",
+        "is_exact_portal_cost": False,
+        "estimated": True,
+    }
+    assert sensor._attr_state_class is None
+    assert sensor._attr_native_unit_of_measurement == "USD"
+
+
+def test_gas_cost_sensor_added_only_when_gas_discovered_and_rate_configured():
+    async def run(services, gas_rate):
+        coordinator = make_coordinator([])
+        coordinator.discovered_services = services
+        coordinator.gas_rate = gas_rate
+        hass = MagicMock()
+        hass.data = {DOMAIN: {"entry": coordinator}}
+        entry = MagicMock()
+        entry.entry_id = "entry"
+        entities = []
+        await async_setup_entry(hass, entry, entities.extend)
+        return entities
+
+    assert not any(
+        isinstance(e, PsegGasCostSensor)
+        for e in asyncio.run(run([{"type_id": 4, "label": "Gas"}], None))
+    )
+    assert not any(
+        isinstance(e, PsegGasCostSensor)
+        for e in asyncio.run(run([{"type_id": 1, "label": "Electric"}], 1.45))
+    )
+    assert any(
+        isinstance(e, PsegGasCostSensor)
+        for e in asyncio.run(run([{"type_id": 4, "label": "Gas"}], 1.45))
+    )
+
+
+def test_late_gas_cost_sensor_is_added_once_by_coordinator_listener():
+    coordinator = make_coordinator([])
+    coordinator.gas_rate = 1.45
+    listener = None
+
+    def add_listener(callback):
+        nonlocal listener
+        listener = callback
+        return MagicMock()
+
+    coordinator.async_add_listener.side_effect = add_listener
+    hass = MagicMock()
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    entities = []
+
+    asyncio.run(async_setup_entry(hass, entry, entities.extend))
+    assert not any(isinstance(e, PsegGasCostSensor) for e in entities)
+
+    coordinator.discovered_services = [{"type_id": 4, "label": "Gas"}]
+    listener()
+    listener()
+
+    cost_entities = [e for e in entities if isinstance(e, PsegGasCostSensor)]
+    assert len(cost_entities) == 1
+
+
+def test_parse_gas_dollar_usage_type_detects_select_and_ignores_hidden_input():
+    primary_html = {
+        "AjaxResults": [{
+            "Action": "Replace",
+            "Value": (
+                '<form id="chartControlForm">'
+                '<select id="UsageType" name="UsageType">'
+                '<option value="1" selected>Consumption (CCF)</option>'
+                '<option value="3">Dollar ($)</option>'
+                "</select></form>"
+            ),
+        }]
+    }
+    invited_html = {
+        "AjaxResults": [{
+            "Action": "Replace",
+            "Value": '<form id="chartControlForm"><input type="hidden" name="UsageType" value="1" /></form>',
+        }]
+    }
+
+    assert parse_gas_dollar_usage_type(primary_html) == "3"
+    assert parse_gas_dollar_usage_type(invited_html) is None
+    assert parse_gas_dollar_usage_type(None) is None
+
+
+def test_parse_gas_cost_data_and_attach_to_matching_periods():
+    usage_records = parse_gas_data(fixture("chartdata_gas_nonzero.json"))
+    costs = parse_gas_cost_data(
+        fixture("chartdata_gas_dollar.json"),
+        meter="000000000042 (PGBRSGH)",
+    )
+    enriched = attach_gas_costs(usage_records, costs)
+
+    assert costs == {
+        (date(2026, 7, 14), date(2026, 8, 11)): 145.25,
+        (date(2026, 8, 12), date(2026, 9, 10)): 12.5,
+    }
+    assert enriched[0]["cost"] == 145.25
+    assert enriched[0]["is_exact_cost"] is True
+    assert enriched[1]["cost"] == 12.5
+    assert enriched[1]["is_exact_cost"] is True
+
+
+def test_fetch_gas_data_fetches_portal_dollars_when_option_present_and_resets_usage_type():
+    client = PsegClient(cookie="MM_SID=abc")
+    chart_html_with_dollar = {
+        "AjaxResults": [{
+            "Action": "Replace",
+            "Value": (
+                '<select id="UsageType" name="UsageType">'
+                '<option value="1">Consumption (CCF)</option>'
+                '<option value="3">Dollar ($)</option>'
+                "</select>"
+            ),
+        }]
+    }
+    ccf_data = fixture("chartdata_gas_nonzero.json")
+    dollar_data = fixture("chartdata_gas_dollar.json")
+    with (
+        patch.object(client, "_get_verification_token", return_value="token"),
+        patch.object(
+            client.session,
+            "get",
+            side_effect=[
+                portal_response(),
+                portal_response(ccf_data),
+                portal_response(dollar_data),
+                portal_response(),
+            ],
+        ) as get,
+        patch.object(
+            client.session,
+            "post",
+            side_effect=[
+                portal_response(chart_html_with_dollar),
+                portal_response(),
+                portal_response(),
+            ],
+        ) as post,
+    ):
+        records = client.fetch_gas_data()
+
+    assert [r["cost"] for r in records] == [145.25, 12.5]
+    assert all(r["is_exact_cost"] for r in records)
+    assert [call.kwargs["data"]["UsageType"] for call in post.call_args_list] == ["1", "3", "1"]
+    assert get.call_args_list[0].kwargs["params"] == {"ServiceType": 4}
+    assert get.call_args_list[-1].kwargs["params"] == {"ServiceType": 1}
+
+
+def test_fetch_gas_data_keeps_ccf_when_dollar_fetch_fails():
+    client = PsegClient(cookie="MM_SID=abc")
+    chart_html_with_dollar = {
+        "AjaxResults": [{
+            "Action": "Replace",
+            "Value": (
+                '<select name="UsageType">'
+                '<option value="1">Consumption (CCF)</option>'
+                '<option value="3">Dollar ($)</option>'
+                "</select>"
+            ),
+        }]
+    }
+    ccf_data = fixture("chartdata_gas_nonzero.json")
+    with (
+        patch.object(client, "_get_verification_token", return_value="token"),
+        patch.object(
+            client.session,
+            "get",
+            side_effect=[portal_response(), portal_response(ccf_data), portal_response()],
+        ) as get,
+        patch.object(
+            client.session,
+            "post",
+            side_effect=[
+                portal_response(chart_html_with_dollar),
+                requests.ConnectionError("dollar chart timeout"),
+            ],
+        ),
+    ):
+        records = client.fetch_gas_data()
+
+    assert [r["ccf"] for r in records] == [120.5, 0.0]
+    assert all("cost" not in r for r in records)
+    assert get.call_args_list[-1].kwargs["params"] == {"ServiceType": 1}
+
+
+def test_gas_cost_statistics_use_portal_dollars_without_custom_rate():
+    records = [
+        {"start": date(2026, 9, 30), "end": date(2026, 10, 28), "ccf": 37.598, "cost": 46.84, "is_exact_cost": True},
+        {"start": date(2026, 10, 29), "end": date(2026, 11, 30), "ccf": 89.73, "cost": 99.91, "is_exact_cost": True},
+    ]
+    _, imported = import_all_gas_statistics(records, {}, gas_rate=None)
+
+    assert set(imported) == {"pseg:gas_consumption", "pseg:gas_cost"}
+    _, cost_rows = imported["pseg:gas_cost"]
+    assert [row["state"] for row in cost_rows] == [46.84, 99.91]
+    assert [row["sum"] for row in cost_rows] == [46.84, 146.75]
+
+
+def test_gas_cost_sensor_uses_exact_portal_cost_when_no_rate_override():
+    coordinator = MagicMock()
+    coordinator.gas_rate = None
+    coordinator.data = {
+        "gas": [{
+            "start": date(2026, 10, 29),
+            "end": date(2026, 11, 30),
+            "ccf": 89.73,
+            "cost": 99.91,
+            "is_exact_cost": True,
+            "meter": "fake meter",
+        }]
+    }
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    sensor = PsegGasCostSensor(coordinator, entry)
+
+    assert sensor.native_value == 99.91
+    assert sensor.extra_state_attributes == {
+        "period_start": date(2026, 10, 29),
+        "period_end": date(2026, 11, 30),
+        "meter": "fake meter",
+        "rate_applied": 1.1135,
+        "rate_source": "portal",
+        "is_exact_portal_cost": True,
+        "estimated": False,
+    }
+
+
+def test_late_gas_cost_sensor_added_when_portal_cost_arrives_after_discovery():
+    coordinator = make_coordinator([])
+    coordinator.discovered_services = [{"type_id": 4, "label": "Gas"}]
+    coordinator.gas_rate = None
+    listener = None
+
+    def add_listener(callback):
+        nonlocal listener
+        listener = callback
+        return MagicMock()
+
+    coordinator.async_add_listener.side_effect = add_listener
+    hass = MagicMock()
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    entities = []
+
+    asyncio.run(async_setup_entry(hass, entry, entities.extend))
+    assert any(isinstance(e, PsegGasConsumptionSensor) for e in entities)
+    assert not any(isinstance(e, PsegGasCostSensor) for e in entities)
+
+    coordinator._gas_data = [{"start": date(2026, 10, 29), "end": date(2026, 11, 30), "ccf": 89.73, "cost": 99.91}]
+    listener()
+    listener()
+
+    assert len([e for e in entities if isinstance(e, PsegGasConsumptionSensor)]) == 1
+    assert len([e for e in entities if isinstance(e, PsegGasCostSensor)]) == 1
+
+
+def test_gas_monthly_base_charge_prorates_by_period_days():
+    from custom_components.pseg.const import CONF_GAS_MONTHLY_CHARGE
+
+    records = [
+        {"start": date(2026, 7, 31), "end": date(2026, 8, 28), "ccf": 9.399},     # 29 days
+        {"start": date(2026, 1, 31), "end": date(2026, 3, 30), "ccf": 297.659},   # 59 days (2-month cycle)
+    ]
+    entry = MagicMock()
+    entry.options = {CONF_GAS_RATE: 1.056, CONF_GAS_MONTHLY_CHARGE: 8.05}
+    coordinator = PsegDataUpdateCoordinator(MagicMock(), MagicMock(), {}, config_entry=entry)
+    assert coordinator.gas_rate == 1.056
+    assert coordinator.gas_monthly_charge == 8.05
+
+    recorder = MagicMock()
+
+    async def execute(func, *args):
+        return func(*args)
+
+    recorder.async_add_executor_job = execute
+    imported = {}
+    dt_util = MagicMock()
+    dt_util.UTC = UTC
+    dt_util.as_utc.side_effect = lambda value: value.astimezone(UTC)
+
+    with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
+        coordinator_module, "get_instance", return_value=recorder
+    ), patch.object(
+        coordinator_module, "get_last_statistics", return_value={}
+    ), patch.object(
+        coordinator_module, "StatisticData", side_effect=lambda **kwargs: kwargs
+    ), patch.object(
+        coordinator_module,
+        "async_add_external_statistics",
+        side_effect=lambda hass, meta, stats: imported.update({meta["statistic_id"]: list(stats)}),
+    ):
+        asyncio.run(coordinator.async_record_gas_statistics(records))
+
+    cost_rows = imported["pseg:gas_cost"]
+    expected_mar = round(297.659 * 1.056 + 8.05 * (59 / 30.0), 4)
+    expected_aug = round(9.399 * 1.056 + 8.05 * (29 / 30.0), 4)
+    assert [row["state"] for row in cost_rows] == [expected_mar, expected_aug]
+    assert cost_rows[-1]["sum"] == round(expected_mar + expected_aug, 4)
