@@ -110,6 +110,9 @@ def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[st
     one with non-negative delivered values and one with non-positive received (grid
     export) values. Non-solar accounts expose a single series per meter, returning
     ({}, ) for received.
+
+    Accounts with several meters use the first one with usage, then the first one
+    with any non-zero reading (export only), then the first one with readings.
     """
     meters = [
         series
@@ -125,7 +128,15 @@ def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[st
             name = str(meter.get("name") or "")
             grouped.setdefault(name, []).append((meter, vals))
 
-    for name, entries in grouped.items():
+    def _rank(item: tuple[str, list[tuple[dict[str, Any], list[float]]]]) -> int:
+        readings = [v for _, vals in item[1] for v in vals]
+        if any(v > 0 for v in readings):
+            return 0
+        return 1 if any(v < 0 for v in readings) else 2
+
+    if grouped:
+        # min() keeps the portal's order for meters of the same rank.
+        name, entries = min(grouped.items(), key=_rank)
         delivered = next(
             (m for m, vals in entries if all(v >= 0 for v in vals) and any(v > 0 for v in vals)),
             next(

@@ -69,6 +69,20 @@ class TestSolarReturnParsing(unittest.TestCase):
         self.assertIs(sel_del, delivered)
         self.assertEqual(sel_rec, {})
 
+    def test_zero_meter_first_does_not_hide_solar_meter(self):
+        zero = {"name": "Meter #111", "data": [{"x": X0, "y": 0.0}]}
+        delivered = {"name": "Meter #222", "data": [{"x": X0, "y": 2.0}]}
+        received = {"name": "Meter #222", "data": [{"x": X0, "y": -1.0}]}
+        self.assertEqual(select_meter_series_pair([zero, delivered, received]), (delivered, received))
+
+    def test_zero_meter_first_does_not_hide_export_only_meter(self):
+        zero = {"name": "Meter #111", "data": [{"x": X0, "y": 0.0}]}
+        delivered = {"name": "Meter #222", "data": [{"x": X0, "y": 0.0}]}
+        received = {"name": "Meter #222", "data": [{"x": X0, "y": -1.0}]}
+        sel_del, sel_rec = select_meter_series_pair([zero, delivered, received])
+        self.assertIs(sel_del, delivered)
+        self.assertIs(sel_rec, received)
+
     def test_parse_chart_data_extracts_positive_return_hourly_records(self):
         client = PsegClient(cookie="MM_SID=abc", user_configured_rate=0.2)
         parsed = client._parse_chart_data(_solar_chart_payload())
