@@ -4,7 +4,7 @@ import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -344,9 +344,10 @@ def import_gas_statistics(records, existing):
         side_effect=lambda hass, meta, stats: (metadata.update(meta), rows.extend(stats)),
     ):
         asyncio.run(coordinator.async_record_gas_statistics(records))
-        get_last.assert_called_once_with(
-            coordinator.hass, 1000, "pseg:gas_consumption", True, {"sum"}
-        )
+        assert get_last.call_args_list[:2] == [
+            call(coordinator.hass, 1000, "pseg:gas_consumption", True, {"sum"}),
+            call(coordinator.hass, 1000, "pseg:gas_cost", True, {"state", "sum"}),
+        ]
     return metadata, rows
 
 
@@ -637,22 +638,59 @@ def test_gas_cost_statistics_use_usd_metadata_and_previous_sum_baseline():
     assert [row["sum"] for row in cost_rows] == [765.0, 795.0]
 
 
-def test_gas_cost_statistics_rechain_when_rate_or_usage_changes():
+def test_gas_cost_statistics_keep_stored_costs_when_rate_changes():
+    records = [
+        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
+        {"start": date(2027, 1, 2), "end": date(2027, 1, 31), "ccf": 30.0},
+    ]
+    existing = {
+        "pseg:gas_cost": [
+            {"start": datetime(2026, 11, 1, tzinfo=UTC), "state": 9.0, "sum": 100.0},
+            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "state": 15.0, "sum": 115.0},
+            {"start": datetime(2027, 1, 1, 5, tzinfo=UTC).timestamp(), "state": 30.0, "sum": 145.0},
+        ],
+    }
+    _, updated = import_all_gas_statistics(records, existing, gas_rate=2.0)
+
+    cost_rows = updated["pseg:gas_cost"][1]
+    assert [row["state"] for row in cost_rows] == [15.0, 30.0, 60.0]
+    assert [row["sum"] for row in cost_rows] == [115.0, 145.0, 205.0]
+
+
+def test_gas_cost_statistics_skip_cost_when_stored_value_is_unreadable(caplog):
     records = [
         {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
         {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
     ]
     existing = {
         "pseg:gas_cost": [
-            {"start": datetime(2026, 11, 1, tzinfo=UTC), "sum": 100.0},
+            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "state": None, "sum": 115.0},
         ],
     }
-    _, first = import_all_gas_statistics(records, existing, gas_rate=1.5)
-    existing["pseg:gas_cost"].extend(first["pseg:gas_cost"][1])
-    _, updated = import_all_gas_statistics(records, existing, gas_rate=2.0)
+    _, imported = import_all_gas_statistics(records, existing, gas_rate=2.0)
 
-    assert [row["state"] for row in updated["pseg:gas_cost"][1]] == [20.0, 40.0]
-    assert [row["sum"] for row in updated["pseg:gas_cost"][1]] == [120.0, 160.0]
+    assert "pseg:gas_cost" not in imported
+    assert "pseg:gas_consumption" in imported
+    assert "skipping the gas cost import" in caplog.text
+
+
+def test_gas_cost_statistics_replace_stored_estimate_with_portal_cost():
+    record = {
+        "start": date(2026, 11, 2),
+        "end": date(2026, 12, 1),
+        "ccf": 10.0,
+        "cost": 24.5,
+        "is_exact_cost": True,
+    }
+    existing = {
+        "pseg:gas_cost": [
+            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "state": 15.0, "sum": 115.0},
+        ],
+    }
+    _, imported = import_all_gas_statistics([record], existing, gas_rate=2.0)
+
+    assert [row["state"] for row in imported["pseg:gas_cost"][1]] == [24.5]
 
 
 def test_gas_cost_sensor_value_and_attributes():
@@ -1115,6 +1153,47 @@ def test_gas_monthly_base_charge_prorates_by_period_days():
     expected_aug = round(9.399 * 1.056 + 8.05 * (29 / 30.0), 4)
     assert [row["state"] for row in cost_rows] == [expected_mar, expected_aug]
     assert cost_rows[-1]["sum"] == round(expected_mar + expected_aug, 4)
+
+
+def test_gas_cost_lookup_failure_skips_cost_but_imports_consumption(caplog):
+    records = [{
+        "start": date(2026, 11, 2),
+        "end": date(2026, 12, 1),
+        "ccf": 10.0,
+    }]
+    entry = MagicMock()
+    entry.options = {CONF_GAS_RATE: 1.5}
+    coordinator = PsegDataUpdateCoordinator(
+        MagicMock(), MagicMock(), {}, config_entry=entry
+    )
+    recorder = MagicMock()
+    imported = []
+
+    async def execute(func, *args):
+        if args[2] == "pseg:gas_cost":
+            raise RuntimeError("recorder unavailable")
+        return func(*args)
+
+    recorder.async_add_executor_job = execute
+    dt_util = MagicMock()
+    dt_util.UTC = UTC
+    dt_util.as_utc.side_effect = lambda value: value.astimezone(UTC)
+
+    with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
+        coordinator_module, "get_instance", return_value=recorder
+    ), patch.object(
+        coordinator_module, "get_last_statistics", return_value={}
+    ), patch.object(
+        coordinator_module, "StatisticData", side_effect=lambda **kwargs: kwargs
+    ), patch.object(
+        coordinator_module,
+        "async_add_external_statistics",
+        side_effect=lambda hass, meta, stats: imported.append(meta["statistic_id"]),
+    ):
+        asyncio.run(coordinator.async_record_gas_statistics(records))
+
+    assert imported == ["pseg:gas_consumption"]
+    assert "Could not read stored gas costs from LTS: recorder unavailable" in caplog.text
 
 
 def test_backfill_history_also_backfills_gas_when_gas_service_discovered():

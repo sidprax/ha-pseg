@@ -918,16 +918,10 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 ccf = float(record["ccf"])
             except (KeyError, TypeError, ValueError):
                 continue
-            resolved_cost, _ = calculate_gas_cost(
-                record,
-                self.gas_rate,
-                self.gas_monthly_charge,
-                decimals=4,
-            )
             start_utc = datetime.combine(
                 local_date, time.min, tzinfo=PORTAL_TIMEZONE
             ).astimezone(dt_util.UTC)
-            normalized.append({"start": start_utc, "ccf": ccf, "cost": resolved_cost})
+            normalized.append({"start": start_utc, "ccf": ccf, "record": record})
 
         if not normalized:
             return
@@ -950,14 +944,58 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             [(item["start"], item["ccf"]) for item in normalized],
         )
 
-        cost_points: list[tuple[datetime, float]] = [
-            (item["start"], item["cost"])
-            for item in normalized
-            if item["cost"] is not None
-        ]
+        cost_id = f"{DOMAIN}:gas_cost"
+        try:
+            stored_cost_stats = await get_instance(self.hass).async_add_executor_job(
+                get_last_statistics,
+                self.hass,
+                1000,
+                cost_id,
+                True,
+                {"state", "sum"},
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not read stored gas costs from LTS: %s", err)
+            return
+
+        fetched_starts = {item["start"] for item in normalized}
+        stored_costs: dict[datetime, float] = {}
+        for statistic in stored_cost_stats.get(cost_id, []):
+            start = statistic.get("start")
+            if isinstance(start, (int, float)) and not isinstance(start, bool):
+                start = datetime.fromtimestamp(start, tz=dt_util.UTC)
+            elif isinstance(start, datetime):
+                start = dt_util.as_utc(start)
+            else:
+                continue
+            if start not in fetched_starts:
+                continue
+            try:
+                stored_costs[start] = float(statistic["state"])
+            except (KeyError, TypeError, ValueError):
+                _LOGGER.warning(
+                    "Stored gas cost at %s has no readable value; "
+                    "skipping the gas cost import",
+                    start.isoformat(),
+                )
+                return
+
+        cost_points: list[tuple[datetime, float]] = []
+        for item in normalized:
+            calculated_cost, is_exact_cost = calculate_gas_cost(
+                item["record"],
+                self.gas_rate,
+                self.gas_monthly_charge,
+                decimals=4,
+            )
+            if is_exact_cost:
+                cost = calculated_cost
+            else:
+                cost = stored_costs.get(item["start"], calculated_cost)
+            if cost is not None:
+                cost_points.append((item["start"], cost))
 
         if cost_points:
-            cost_id = f"{DOMAIN}:gas_cost"
             cost_meta: StatisticMetaData = {
                 "has_mean": False,
                 "has_sum": True,
