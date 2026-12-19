@@ -14,6 +14,10 @@ CONF_GAS_MONTHLY_CHARGE = "gas_monthly_charge"
 CONF_AUTH_TYPE = "auth_type"
 CONF_KEEP_ALIVE = "keep_alive"
 CONF_PORTAL_URL = "portal_url"
+# Configured electric meter number.
+CONF_METER = "meter"
+# Use automatic electric meter selection.
+METER_AUTO = "auto"
 
 AUTH_TYPE_MYMETER = "mymeter"
 AUTH_TYPE_OKTA = "okta"

@@ -16,7 +16,7 @@ import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType
 
-from .const import CONF_COOKIE, DOMAIN, KEEPALIVE_RETRY_SECONDS
+from .const import CONF_COOKIE, CONF_METER, DOMAIN, KEEPALIVE_RETRY_SECONDS, METER_AUTO
 from .coordinator import (
     PsegDataUpdateCoordinator,
     keep_alive_enabled,
@@ -111,7 +111,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
     cookie = entry.data.get(CONF_COOKIE, "")
-    client = PsegClient(cookie, portal_url=get_portal_url(entry.data))
+    client = PsegClient(
+        cookie,
+        portal_url=get_portal_url(entry.data),
+        meter=entry.options.get(CONF_METER, entry.data.get(CONF_METER, METER_AUTO)),
+    )
     coordinator = PsegDataUpdateCoordinator(hass, client, dict(entry.data), config_entry=entry)
     hass.data[DOMAIN][entry.entry_id] = coordinator
 

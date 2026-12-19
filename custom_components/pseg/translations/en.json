@@ -96,6 +96,13 @@
           "mfa_method": "Two-Factor Method (SMS or Email)"
         }
       },
+      "meter": {
+        "title": "Choose an electric meter",
+        "description": "Choose a meter or use automatic selection.",
+        "data": {
+          "meter": "Electric meter"
+        }
+      },
       "mfa": {
         "title": "Two-Factor Verification",
         "description": "A 6-digit verification code has been sent to your selected phone or email. Enter the code below, or check 'Cancel and restart' to start over.",
@@ -127,8 +134,9 @@
     "step": {
       "init": {
         "title": "PSE&G Energy Options",
-        "description": "Configure rate overrides and companion authentication service settings.",
+        "description": "Configure rate overrides, companion authentication service settings and, on accounts with several electric meters, the meter to use.",
         "data": {
+          "meter": "Electric meter",
           "electric_rate": "Custom Electricity Rate ($/kWh, leave empty for auto-derived 7-day average)",
           "gas_rate": "Custom Gas Rate ($/CCF, optional)",
           "gas_monthly_charge": "Gas Monthly Base Charge ($/month, optional)",

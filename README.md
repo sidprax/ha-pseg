@@ -129,6 +129,11 @@ This companion add-on is required for automated headless sign-in (**Option 2 (Re
    - **Session Browser Cookie: Primary PSE&G Account**
 5. Follow the on-screen prompts for your selected method and click **Submit**.
 
+If your account has several active electric meters, the integration asks
+which one to use during setup and reconfiguration. **Automatic** prefers a
+meter with usage and is the default. Change it later under **Settings** > **Devices & Services** >
+**PSE&G Energy** > **Configure**.
+
 ## Home Assistant Energy Dashboard
 
 The integration natively publishes official Home Assistant External Statistics for both electricity consumption and cost:

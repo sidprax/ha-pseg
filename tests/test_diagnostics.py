@@ -54,6 +54,7 @@ from custom_components.pseg.const import (  # noqa: E402
     CONF_COOKIE,
     CONF_ELECTRIC_RATE,
     CONF_KEEP_ALIVE,
+    CONF_METER,
     CONF_MFA_METHOD,
     CONF_PASSWORD,
     CONF_USERNAME,
@@ -89,6 +90,17 @@ def make_hass(coordinators=None):
 
 def run(hass, entry):
     return asyncio.run(async_get_config_entry_diagnostics(hass, entry))
+
+
+def test_configured_meter_redaction():
+    entry = make_entry({CONF_METER: "123"}, options={CONF_METER: "456"})
+    result = run(make_hass(), entry)
+    assert result["entry"]["data"][CONF_METER] == REDACTED
+    assert result["entry"]["options"][CONF_METER] == REDACTED
+    entry = make_entry({CONF_METER: "auto"}, options={CONF_METER: "auto"})
+    result = run(make_hass(), entry)
+    assert result["entry"]["data"][CONF_METER] == "auto"
+    assert result["entry"]["options"][CONF_METER] == "auto"
 
 
 def addon_entry():

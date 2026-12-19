@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
 import logging
 import math
 from typing import Any, Dict, Optional
@@ -15,6 +16,12 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .const import (
     AUTH_TYPE_COOKIE,
@@ -29,6 +36,7 @@ from .const import (
     CONF_KEEP_ALIVE,
     CONF_MFA_CODE,
     CONF_MFA_METHOD,
+    CONF_METER,
     CONF_PASSWORD,
     CONF_PORTAL_URL,
     CONF_USERNAME,
@@ -39,6 +47,7 @@ from .const import (
     DOMAIN,
     MFA_METHOD_EMAIL,
     MFA_METHOD_SMS,
+    METER_AUTO,
     PORTALS,
 )
 from .coordinator import keep_alive_enabled
@@ -53,6 +62,30 @@ from .util import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _electric_meters(services: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return active electric meters with a usable number."""
+    return [
+        meter
+        for service in services if service.get("label", "").casefold() == "electric"
+        for meter in service.get("meters", [])
+        if meter.get("active") and meter.get("meter_number")
+    ]
+
+
+def _meter_selector(meters: list[dict[str, Any]], current_meter: str | None = None) -> SelectSelector:
+    """Build the same readable meter choices for setup and options."""
+    auto_label = "Automatic: The meter with usage (recommended)"
+    if current_meter:
+        auto_label = f"Automatic, currently {current_meter}"
+    options = [SelectOptionDict(value=METER_AUTO, label=auto_label)]
+    for meter in meters:
+        label = f"Meter #{meter['meter_number']}"
+        if meter.get("rate_code"):
+            label += f" ({meter['rate_code']})"
+        options.append(SelectOptionDict(value=meter["meter_number"], label=label))
+    return SelectSelector(SelectSelectorConfig(options=options, mode=SelectSelectorMode.DROPDOWN))
+
+
 class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a multi-step guided config flow for PSE&G Energy."""
 
@@ -63,6 +96,72 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._user_input: Dict[str, Any] = {}
         self._reauth_entry: Optional[config_entries.ConfigEntry] = None
         self._portal_url = DEFAULT_PORTAL_URL
+        self._entry_title = ""
+        self._entry_data: dict[str, Any] = {}
+        self._meters: list[dict[str, Any]] = []
+
+    async def _async_finish_sign_in(self, title: str, data: dict[str, Any]) -> FlowResult:
+        """Complete reauthentication or discover meters before saving the entry."""
+        self._entry_title = title
+        self._entry_data = data
+        if self._reauth_entry and self.context.get("source") != "reconfigure":
+            return self.async_update_reload_and_abort(self._reauth_entry, data=data)
+        # A loaded entry may be polling the same account; discovery switches the
+        # portal's selected service, so it waits for the coordinator's portal lock.
+        coordinator = (
+            self.hass.data.get(DOMAIN, {}).get(self._reauth_entry.entry_id)
+            if self._reauth_entry else None
+        )
+        lock = getattr(coordinator, "_portal_lock", None) or contextlib.nullcontext()
+        try:
+            client = PsegClient(data[CONF_COOKIE], portal_url=self._portal_url)
+            async with lock:
+                services = await self.hass.async_add_executor_job(client.discover_services)
+            self._meters = _electric_meters(services)
+        except (PsegAuthError, PsegConnectionError) as err:
+            _LOGGER.warning("Could not discover electric meters: %s", err)
+            self._meters = []
+        except Exception:
+            _LOGGER.exception("Unexpected error discovering electric meters")
+            self._meters = []
+        if len(self._meters) > 1:
+            return await self.async_step_meter()
+        # Without a choice to offer, reconfigure keeps the stored meter.
+        return self._finish_meter_choice(None if self._reauth_entry else METER_AUTO)
+
+    def _finish_meter_choice(self, meter: str | None) -> FlowResult:
+        """Save the sign-in data and selected meter; None keeps the stored meter."""
+        if self._reauth_entry:
+            if meter is not None:
+                self.hass.config_entries.async_update_entry(
+                    self._reauth_entry, options={**self._reauth_entry.options, CONF_METER: meter}
+                )
+            return self.async_update_reload_and_abort(
+                self._reauth_entry,
+                data=self._entry_data,
+            )
+        return self.async_create_entry(
+            title=self._entry_title, data=self._entry_data, options={CONF_METER: meter}
+        )
+
+    async def async_step_meter(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Choose the electric meter after a successful sign-in."""
+        if user_input is not None:
+            return self._finish_meter_choice(user_input[CONF_METER])
+        entry = self._reauth_entry
+        selected = (
+            entry.options.get(CONF_METER, entry.data.get(CONF_METER, METER_AUTO))
+            if entry else METER_AUTO
+        )
+        values = {meter["meter_number"] for meter in self._meters}
+        if selected != METER_AUTO and selected not in values:
+            selected = METER_AUTO
+        return self.async_show_form(
+            step_id="meter",
+            data_schema=vol.Schema({
+                vol.Required(CONF_METER, default=selected): _meter_selector(self._meters)
+            }),
+        )
 
     @property
     def _cookie_only(self) -> bool:
@@ -325,9 +424,9 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if auth_result:
                     action, cookies, target_url = auth_result
                     if action == "success":
-                        return self.async_update_reload_and_abort(
-                            self._reauth_entry,
-                            data={
+                        return await self._async_finish_sign_in(
+                            "",
+                            {
                                 **self._reauth_entry.data,
                                 CONF_COOKIE: cookies,
                                 CONF_USERNAME: username,
@@ -441,9 +540,9 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 if cookies:
                     if getattr(self, "_reauth_entry", None):
-                        return self.async_update_reload_and_abort(
-                            self._reauth_entry,
-                            data={
+                        return await self._async_finish_sign_in(
+                            "",
+                            {
                                 **self._reauth_entry.data,
                                 CONF_COOKIE: cookies,
                                 CONF_USERNAME: username,
@@ -454,9 +553,9 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         )
                     await self.async_set_unique_id(username.lower())
                     self._abort_if_unique_id_configured()
-                    return self.async_create_entry(
-                        title=f"PSE&G ({username})",
-                        data={
+                    return await self._async_finish_sign_in(
+                        f"PSE&G ({username})",
+                        {
                             CONF_COOKIE: cookies,
                             CONF_USERNAME: username,
                             CONF_PASSWORD: password,
@@ -577,9 +676,9 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     action, cookies, target_url = auth_result
                     if action == "success":
                         if getattr(self, "_reauth_entry", None):
-                            return self.async_update_reload_and_abort(
-                                self._reauth_entry,
-                                data={
+                            return await self._async_finish_sign_in(
+                                "",
+                                {
                                     **self._reauth_entry.data,
                                     CONF_COOKIE: cookies,
                                     CONF_USERNAME: username,
@@ -590,9 +689,9 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             )
                         await self.async_set_unique_id(username.lower())
                         self._abort_if_unique_id_configured()
-                        return self.async_create_entry(
-                            title=f"PSE&G ({username})",
-                            data={
+                        return await self._async_finish_sign_in(
+                            f"PSE&G ({username})",
+                            {
                                 CONF_COOKIE: cookies,
                                 CONF_USERNAME: username,
                                 CONF_PASSWORD: password,
@@ -687,9 +786,9 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 if mfa_success and cookies:
                     if getattr(self, "_reauth_entry", None):
-                        return self.async_update_reload_and_abort(
-                            self._reauth_entry,
-                            data={
+                        return await self._async_finish_sign_in(
+                            "",
+                            {
                                 **self._reauth_entry.data,
                                 CONF_COOKIE: cookies,
                                 CONF_USERNAME: username or self._reauth_entry.data.get(CONF_USERNAME),
@@ -700,9 +799,9 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     if username:
                         await self.async_set_unique_id(username.lower())
                         self._abort_if_unique_id_configured()
-                    return self.async_create_entry(
-                        title=f"PSE&G ({username})" if username else "PSE&G Energy",
-                        data={
+                    return await self._async_finish_sign_in(
+                        f"PSE&G ({username})" if username else "PSE&G Energy",
+                        {
                             CONF_COOKIE: cookies,
                             CONF_USERNAME: username,
                             CONF_PASSWORD: password,
@@ -760,17 +859,17 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if cookie_valid:
             if getattr(self, "_reauth_entry", None):
-                return self.async_update_reload_and_abort(
-                    self._reauth_entry,
-                    data={
+                return await self._async_finish_sign_in(
+                    "",
+                    {
                         **self._reauth_entry.data,
                         CONF_COOKIE: cookie,
                         CONF_AUTH_TYPE: auth_type,
                     },
                 )
-            return self.async_create_entry(
-                title="PSE&G Energy",
-                data={
+            return await self._async_finish_sign_in(
+                "PSE&G Energy",
+                {
                     CONF_COOKIE: cookie,
                     CONF_AUTH_TYPE: auth_type,
                     CONF_PORTAL_URL: self._portal_url,
@@ -901,6 +1000,8 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 user_input[CONF_AUTH_SERVER_URL] = ""
 
             if not errors:
+                if CONF_METER not in user_input and CONF_METER in self.config_entry.options:
+                    user_input[CONF_METER] = self.config_entry.options[CONF_METER]
                 return self.async_create_entry(title="", data=user_input)
 
         current_rate = self.config_entry.options.get(
@@ -965,6 +1066,23 @@ class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 default=keep_alive_enabled(self.config_entry.data, self.config_entry.options),
             )
         ] = bool
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        if coordinator:
+            meters = _electric_meters(coordinator.discovered_services)
+            if len(meters) > 1:
+                selected = self.config_entry.options.get(
+                    CONF_METER, self.config_entry.data.get(CONF_METER, METER_AUTO)
+                )
+                if selected != METER_AUTO and selected not in {
+                    meter["meter_number"] for meter in meters
+                }:
+                    selected = METER_AUTO
+                # The polled meter is the automatic pick only while automatic is selected.
+                current = (coordinator.data or {}).get("meter") if selected == METER_AUTO else None
+                schema_dict[vol.Required(CONF_METER, default=selected)] = _meter_selector(
+                    meters,
+                    current if isinstance(current, str) and current.startswith("Meter #") else None,
+                )
 
         options_schema = vol.Schema(schema_dict)
 

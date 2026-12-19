@@ -7,6 +7,8 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import tests.conftest  # noqa: F401
@@ -18,6 +20,60 @@ from custom_components.pseg.pseg_client import PsegClient, select_meter_series_p
 
 X0 = int(datetime(2026, 10, 20, 12, tzinfo=timezone.utc).timestamp() * 1000)
 HOUR_MS = 3_600_000
+
+
+@pytest.mark.parametrize("requested", ["12345678", "12345678g"])
+def test_select_exact_meter_number_and_solar_pair(requested):
+    """A selected meter never matches the other number's prefix."""
+    plain = {
+        "name": "Meter #12345678 (RS)",
+        "data": [{"y": 0 if requested == "12345678" else 2}],
+    }
+    suffix = {
+        "name": "Meter #12345678g",
+        "data": [{"y": 2 if requested == "12345678" else 0}],
+    }
+    exported = {"name": "Meter #12345678g", "data": [{"y": -1}]}
+    result = select_meter_series_pair([plain, suffix, exported], requested)
+    assert result == ((plain, {}) if requested == "12345678" else (suffix, exported))
+
+
+@pytest.mark.parametrize("name", ["Meter #other", "Meter #wanted"])
+def test_selected_meter_falls_back_when_missing_or_without_readings(name, caplog):
+    available = {"name": "Meter #available", "data": [{"y": 3}]}
+    empty = {"name": name, "data": [{"y": None}]}
+    assert select_meter_series_pair([empty, available], "wanted") == (available, {})
+    assert "using automatic selection" in caplog.text
+
+
+@pytest.mark.parametrize("meter", [None, "auto"])
+def test_auto_selection_retains_usage_ranking(meter):
+    zero = {"name": "Meter #first", "data": [{"y": 0}]}
+    usage = {"name": "Meter #second", "data": [{"y": 1}]}
+    assert select_meter_series_pair([zero, usage], meter) == (usage, {})
+
+
+def test_client_applies_selection_to_poll_and_backfill():
+    client = PsegClient(cookie="MM_SID=abc", meter="chosen")
+    payload = _solar_chart_payload()
+    series = payload["Data"]["series"]
+    chosen = {"name": "Meter #chosen", "data": [
+        {"x": X0, "y": 4.0, "hs": {"start": "10/20/2026", "end": "10/20/2026"}}
+    ]}
+    series.append(chosen)
+    assert client._parse_chart_data(payload)["hourly_records"][0]["kwh"] == 4.0
+    client.session = MagicMock()
+    client.session.post.return_value = MagicMock(
+        status_code=200, is_redirect=False, url="https://example.com/Dashboard/Chart"
+    )
+    response = MagicMock(
+        status_code=200, is_redirect=False, url="https://example.com/Dashboard/ChartData"
+    )
+    response.json.return_value = payload
+    client.session.get.return_value = response
+    with patch.object(client, "_get_verification_token", return_value="tok"):
+        records = client.fetch_history_range("2026-10-20", "2026-10-20")
+    assert records[0]["kwh"] == 4.0
 
 
 def _solar_chart_payload() -> dict:

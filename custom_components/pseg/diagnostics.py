@@ -16,10 +16,12 @@ from homeassistant.core import HomeAssistant
 from .const import (
     CONF_AUTH_SERVER_URL,
     CONF_COOKIE,
+    CONF_METER,
     CONF_MFA_CODE,
     CONF_PASSWORD,
     CONF_USERNAME,
     DOMAIN,
+    METER_AUTO,
 )
 from .coordinator import keep_alive_enabled
 
@@ -113,6 +115,10 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
     data = async_redact_data(dict(entry.data), TO_REDACT)
+    options = async_redact_data(dict(entry.options), TO_REDACT)
+    for original, redacted in ((entry.data, data), (entry.options, options)):
+        if original.get(CONF_METER) == METER_AUTO:
+            redacted[CONF_METER] = METER_AUTO
     if CONF_AUTH_SERVER_URL in data:
         data[CONF_AUTH_SERVER_URL] = _auth_server_host(data[CONF_AUTH_SERVER_URL])
 
@@ -123,7 +129,7 @@ async def async_get_config_entry_diagnostics(
             "unique_id": REDACTED if entry.unique_id else None,
             "version": entry.version,
             "data": data,
-            "options": async_redact_data(dict(entry.options), TO_REDACT),
+            "options": options,
         },
         "keep_alive_enabled": keep_alive_enabled(entry.data, entry.options),
         "coordinator": None,

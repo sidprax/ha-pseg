@@ -1,9 +1,12 @@
 """Tests for MyMeter portal selection."""
 
+import asyncio
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -11,12 +14,39 @@ import tests.conftest  # noqa: F401  (stubs Home Assistant for direct unittest i
 
 from custom_components.pseg.const import (
     CONF_PORTAL_URL,
+    CONF_METER,
     DEFAULT_PORTAL_URL,
     PORTAL_URL_LI,
     PORTAL_URL_NJ,
 )
 from custom_components.pseg.pseg_client import KEEPALIVE_PATH, PsegClient
 from custom_components.pseg.util import get_portal_url
+
+
+@pytest.mark.parametrize(
+    ("data", "options", "expected"),
+    [({}, {}, "auto"), ({CONF_METER: "123"}, {}, "123"),
+     ({CONF_METER: "123"}, {CONF_METER: "456"}, "456")],
+)
+def test_setup_passes_configured_meter(data, options, expected):
+    from custom_components.pseg import async_setup_entry
+
+    entry = MagicMock(data=data, options=options, entry_id="test")
+    hass = MagicMock()
+    hass.data = {}
+    hass.config_entries.async_forward_entry_setups = AsyncMock()
+    coordinator = MagicMock()
+    coordinator.async_config_entry_first_refresh = AsyncMock()
+    with (
+        patch("custom_components.pseg.PsegClient") as client,
+        patch(
+            "custom_components.pseg.PsegDataUpdateCoordinator", return_value=coordinator
+        ),
+        patch("custom_components.pseg._async_register_backfill_service"),
+        patch("custom_components.pseg.keep_alive_enabled", return_value=False),
+    ):
+        assert asyncio.run(async_setup_entry(hass, entry))
+    assert client.call_args.kwargs["meter"] == expected
 
 
 def response(url: str) -> MagicMock:

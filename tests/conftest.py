@@ -61,6 +61,7 @@ for mod in [
     "homeassistant.helpers.config_validation",
     "homeassistant.helpers.event",
     "homeassistant.helpers.issue_registry",
+    "homeassistant.helpers.selector",
     "homeassistant.helpers.typing",
     "homeassistant.helpers.update_coordinator",
     "homeassistant.util",
@@ -133,6 +134,11 @@ sys.modules["homeassistant.helpers.entity"].DeviceInfo = FakeDeviceInfo
 sys.modules["homeassistant.helpers.entity_platform"].AddEntitiesCallback = object
 sys.modules["homeassistant.helpers.entity_registry"].async_get = MagicMock()
 sys.modules["homeassistant.helpers.restore_state"].RestoreEntity = FakeRestoreEntity
+selector_mod = sys.modules["homeassistant.helpers.selector"]
+selector_mod.SelectOptionDict = dict
+selector_mod.SelectSelectorConfig = dict
+selector_mod.SelectSelector = lambda config: config
+selector_mod.SelectSelectorMode = SimpleNamespace(DROPDOWN="dropdown")
 sensor_mod = sys.modules["homeassistant.components.sensor"]
 sensor_mod.SensorDeviceClass = SimpleNamespace(
     ENERGY="energy", GAS="gas", MONETARY="monetary", TEMPERATURE="temperature",

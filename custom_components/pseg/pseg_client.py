@@ -17,7 +17,13 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from .const import DEFAULT_ELECTRIC_RATE, DEFAULT_PORTAL_URL, PORTAL_SERVICE_TYPES, SERVICE_TYPE_GAS
+from .const import (
+    DEFAULT_ELECTRIC_RATE,
+    DEFAULT_PORTAL_URL,
+    METER_AUTO,
+    PORTAL_SERVICE_TYPES,
+    SERVICE_TYPE_GAS,
+)
 from .discovery import parse_meters, parse_services
 from .gas import (
     attach_gas_costs,
@@ -103,7 +109,9 @@ def _series_values(series: dict[str, Any]) -> list[float]:
     return values
 
 
-def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+def select_meter_series_pair(
+    series_list: list[dict[str, Any]], meter: str | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Select the (delivered, received) meter series pair from chart data.
 
     Net-metered solar accounts expose two series with the same "Meter #..." name:
@@ -113,6 +121,7 @@ def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[st
 
     Accounts with several meters use the first one with usage, then the first one
     with any non-zero reading (export only), then the first one with readings.
+    A configured meter takes precedence when it has readings.
     """
     meters = [
         series
@@ -122,11 +131,24 @@ def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[st
     ]
 
     grouped: dict[str, list[tuple[dict[str, Any], list[float]]]] = {}
-    for meter in meters:
-        vals = _series_values(meter)
+    for series in meters:
+        vals = _series_values(series)
         if vals:
-            name = str(meter.get("name") or "")
-            grouped.setdefault(name, []).append((meter, vals))
+            name = str(series.get("name") or "")
+            grouped.setdefault(name, []).append((series, vals))
+
+    if meter and meter != METER_AUTO:
+        prefix = f"Meter #{meter}"
+        chosen = {
+            name: entries for name, entries in grouped.items()
+            if name == prefix or name.startswith(prefix + " ")
+        }
+        if chosen:
+            grouped = chosen
+        else:
+            _LOGGER.warning(
+                "Selected PSE&G meter has no readings or is missing; using automatic selection"
+            )
 
     def _rank(item: tuple[str, list[tuple[dict[str, Any], list[float]]]]) -> int:
         readings = [v for _, vals in item[1] for v in vals]
@@ -159,9 +181,11 @@ def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[st
     return {}, {}
 
 
-def select_meter_series(series_list: list[dict[str, Any]]) -> dict[str, Any]:
+def select_meter_series(
+    series_list: list[dict[str, Any]], meter: str | None = None
+) -> dict[str, Any]:
     """Select the meter series containing valid usage readings."""
-    delivered, _ = select_meter_series_pair(series_list)
+    delivered, _ = select_meter_series_pair(series_list, meter)
     return delivered
 
 
@@ -173,10 +197,12 @@ class PsegClient:
         cookie: str,
         user_configured_rate: Optional[float] = None,
         portal_url: str = DEFAULT_PORTAL_URL,
+        meter: str | None = None,
     ) -> None:
         self.base_url = portal_url.rstrip("/")
         self.service_type = PORTAL_SERVICE_TYPES.get(self.base_url)
         self.cookie = cookie
+        self.meter = meter
         try:
             self.user_configured_rate = float(user_configured_rate) if user_configured_rate and float(user_configured_rate) > 0 else None
         except (ValueError, TypeError):
@@ -512,7 +538,7 @@ class PsegClient:
                 _LOGGER.warning("No chart data returned for range %s to %s", chunk_start_str, chunk_end_str)
             else:
                 series_list = chart_data.get("series", [])
-                meter_series, received_series = select_meter_series_pair(series_list)
+                meter_series, received_series = select_meter_series_pair(series_list, self.meter)
 
                 pts = meter_series.get("data", [])
                 for pt in pts:
@@ -767,7 +793,7 @@ class PsegClient:
             raise PsegConnectionError("No series data returned from MyMeter. Unexpected portal response.")
 
         nav_series = series_list[0].get("data", [])
-        meter_series, received_series = select_meter_series_pair(series_list)
+        meter_series, received_series = select_meter_series_pair(series_list, self.meter)
         temp_series = {}
 
         for s in series_list:
