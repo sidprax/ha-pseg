@@ -124,6 +124,22 @@ class TestSelectMeterSeries(unittest.TestCase):
         with_data = {"name": "Meter #2", "data": [{"x": 1, "y": 1.5}]}
         self.assertIs(select_meter_series([empty, with_data]), with_data)
 
+    def test_meter_with_only_zero_readings_does_not_hide_usage(self):
+        zero = {"name": "Meter #1", "data": [{"x": 1, "y": 0.0}, {"x": 2, "y": 0.0}]}
+        with_usage = {"name": "Meter #2", "data": [{"x": 1, "y": 0.0}, {"x": 2, "y": 1.5}]}
+        self.assertIs(select_meter_series([zero, with_usage]), with_usage)
+        self.assertIs(select_meter_series([with_usage, zero]), with_usage)
+
+    def test_first_meter_is_kept_when_several_have_usage(self):
+        first = {"name": "Meter #1", "data": [{"x": 1, "y": 0.5}]}
+        second = {"name": "Meter #2", "data": [{"x": 1, "y": 1.5}]}
+        self.assertIs(select_meter_series([first, second]), first)
+
+    def test_first_meter_is_kept_when_all_readings_are_zero(self):
+        first = {"name": "Meter #1", "data": [{"x": 1, "y": 0.0}]}
+        second = {"name": "Meter #2", "data": [{"x": 1, "y": 0.0}]}
+        self.assertIs(select_meter_series([first, second]), first)
+
     def test_falls_back_to_legacy_meter_name(self):
         meter = {"name": "PSE&G Electric Meter", "data": [{"y": 1.5}]}
         self.assertIs(select_meter_series([meter]), meter)
