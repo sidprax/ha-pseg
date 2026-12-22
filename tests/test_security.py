@@ -217,6 +217,18 @@ class TestDateValidation(unittest.TestCase):
             fake_coord.async_backfill_history.assert_called_once_with(
                 start_date="2026-10-01",
                 end_date="2026-10-02",
+                recompute_gas_cost=False,
+            )
+
+            # The optional recompute_gas_cost flag is passed through
+            fake_coord.async_backfill_history.reset_mock()
+            call_recompute = MagicMock()
+            call_recompute.data = {"recompute_gas_cost": True}
+            loop.run_until_complete(_async_handle_backfill_service(fake_hass, call_recompute))
+            fake_coord.async_backfill_history.assert_called_once_with(
+                start_date=None,
+                end_date=None,
+                recompute_gas_cost=True,
             )
 
             # Service call with invalid date raises HomeAssistantError

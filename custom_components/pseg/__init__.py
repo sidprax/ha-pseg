@@ -71,6 +71,9 @@ async def _async_handle_backfill_service(hass: HomeAssistant, call: ServiceCall)
     """Handle backfill history service call with validated date inputs."""
     raw_start = call.data.get("start_date")
     raw_end = call.data.get("end_date")
+    recompute_gas_cost = call.data.get("recompute_gas_cost", False)
+    if not isinstance(recompute_gas_cost, bool):
+        raise HomeAssistantError("recompute_gas_cost must be true or false")
 
     start_date = str(raw_start).strip() if raw_start is not None else None
     end_date = str(raw_end).strip() if raw_end is not None else None
@@ -87,7 +90,11 @@ async def _async_handle_backfill_service(hass: HomeAssistant, call: ServiceCall)
     total_imported = 0
     for coord in coordinators:
         try:
-            count = await coord.async_backfill_history(start_date=start_date, end_date=end_date)
+            count = await coord.async_backfill_history(
+                start_date=start_date,
+                end_date=end_date,
+                recompute_gas_cost=recompute_gas_cost,
+            )
             total_imported += count
             _LOGGER.info("PSE&G backfill service completed: %d records imported", count)
         except HomeAssistantError:
