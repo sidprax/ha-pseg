@@ -54,6 +54,8 @@ from .util import get_valid_auth_server_url, is_valid_auth_server_url, sanitize_
 
 _LOGGER = logging.getLogger(__name__)
 
+GAS_COST_EXACT_TOLERANCE = 0.005
+
 
 class ReauthStatus:
     """Status object returned by async_reauthenticate for granular error handling."""
@@ -899,9 +901,17 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         )
 
     async def async_record_gas_statistics(
-        self, records: list[dict[str, Any]]
+        self,
+        records: list[dict[str, Any]],
+        is_backfill: bool = False,
+        recompute_gas_cost: bool = False,
     ) -> None:
-        """Import gas billing periods into Home Assistant external statistics."""
+        """Import gas billing periods into Home Assistant external statistics.
+
+        Daily updates append gas costs only for periods newer than the last
+        stored row (exact portal amounts may still upgrade older rows).
+        Backfill keeps stored estimates unless ``recompute_gas_cost`` is set.
+        """
         if not records:
             return
 
@@ -959,7 +969,8 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             return
 
         fetched_starts = {item["start"] for item in normalized}
-        stored_costs: dict[datetime, float] = {}
+        # start -> (raw state, readable state or None, sum)
+        stored_rows: dict[datetime, tuple[Any, float | None, float]] = {}
         for statistic in stored_cost_stats.get(cost_id, []):
             start = statistic.get("start")
             if isinstance(start, (int, float)) and not isinstance(start, bool):
@@ -968,19 +979,28 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 start = dt_util.as_utc(start)
             else:
                 continue
-            if start not in fetched_starts:
-                continue
+            raw_state = statistic.get("state")
             try:
-                stored_costs[start] = float(statistic["state"])
-            except (KeyError, TypeError, ValueError):
-                _LOGGER.warning(
-                    "Stored gas cost at %s has no readable value; "
-                    "skipping the gas cost import",
-                    start.isoformat(),
-                )
-                return
+                state: float | None = float(raw_state)
+                if not math.isfinite(state):
+                    raise ValueError("non-finite state")
+            except (TypeError, ValueError):
+                state = None
+                if start in fetched_starts:
+                    _LOGGER.warning(
+                        "Stored gas cost at %s has no readable value; "
+                        "recomputing that period",
+                        start.isoformat(),
+                    )
+            try:
+                stored_sum = float(statistic.get("sum") or 0.0)
+            except (TypeError, ValueError):
+                stored_sum = 0.0
+            if not math.isfinite(stored_sum):
+                stored_sum = 0.0
+            stored_rows[start] = (raw_state, state, stored_sum)
 
-        cost_points: list[tuple[datetime, float]] = []
+        calculated: list[tuple[datetime, float, bool]] = []
         for item in normalized:
             calculated_cost, is_exact_cost = calculate_gas_cost(
                 item["record"],
@@ -988,25 +1008,101 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 self.gas_monthly_charge,
                 decimals=4,
             )
-            if is_exact_cost:
-                cost = calculated_cost
-            else:
-                cost = stored_costs.get(item["start"], calculated_cost)
-            if cost is not None:
-                cost_points.append((item["start"], cost))
+            if calculated_cost is not None:
+                calculated.append((item["start"], calculated_cost, is_exact_cost))
 
-        if cost_points:
-            cost_meta: StatisticMetaData = {
-                "has_mean": False,
-                "has_sum": True,
-                "mean_type": 0,
-                "unit_class": None,
-                "name": "PSE&G Gas Cost",
-                "source": DOMAIN,
-                "statistic_id": cost_id,
-                "unit_of_measurement": "USD",
-            }
+        if not calculated:
+            return
+
+        cost_meta: StatisticMetaData = {
+            "has_mean": False,
+            "has_sum": True,
+            "mean_type": 0,
+            "unit_class": None,
+            "name": "PSE&G Gas Cost",
+            "source": DOMAIN,
+            "statistic_id": cost_id,
+            "unit_of_measurement": "USD",
+        }
+
+        if is_backfill:
+            cost_points: list[tuple[datetime, float]] = []
+            for start, cost, is_exact_cost in calculated:
+                stored = stored_rows.get(start)
+                if (
+                    not is_exact_cost
+                    and not recompute_gas_cost
+                    and stored is not None
+                    and stored[1] is not None
+                ):
+                    cost = stored[1]
+                cost_points.append((start, cost))
             await self._async_import_gas_series(cost_id, cost_meta, cost_points)
+            return
+
+        # Daily update: append only periods newer than the last stored row, like
+        # async_record_statistics, so manual "Adjust a statistic" edits (which
+        # change sum) survive. Older periods are rewritten only to upgrade a
+        # row to an exact portal amount or to repair an unreadable row.
+        last_stored_start = max(stored_rows) if stored_rows else None
+        to_write: dict[datetime, float] = {}
+        for start, cost, is_exact_cost in calculated:
+            if last_stored_start is None or start > last_stored_start:
+                to_write[start] = cost
+                continue
+            stored = stored_rows.get(start)
+            unreadable = stored is not None and stored[1] is None
+            upgrade = is_exact_cost and (
+                stored is None
+                or (stored[1] is not None and abs(stored[1] - cost) > GAS_COST_EXACT_TOLERANCE)
+            )
+            if unreadable or upgrade:
+                to_write[start] = cost
+
+        if not to_write:
+            _LOGGER.debug("No new gas cost statistics to record for %s", cost_id)
+            return
+
+        # A rewritten row changes the running sum, so later stored rows are
+        # shifted by the same delta (state untouched) to keep the series
+        # continuous and any manual sum adjustment intact.
+        statistics: list[StatisticData] = []
+        prev_sum = 0.0
+        offset = 0.0
+        for start in sorted(set(stored_rows) | set(to_write)):
+            stored = stored_rows.get(start)
+            value = to_write.get(start)
+            if value is None:
+                row_sum = stored[2] + offset
+                if abs(offset) >= 0.00005:
+                    statistics.append(
+                        StatisticData(start=start, state=stored[1], sum=round(row_sum, 4))
+                    )
+                prev_sum = row_sum
+                continue
+            if stored is None:
+                row_sum = prev_sum + value
+                offset += value
+            elif stored[1] is not None:
+                delta = value - stored[1]
+                row_sum = stored[2] + offset + delta
+                offset += delta
+            else:
+                row_sum = prev_sum + value
+                offset = row_sum - stored[2]
+            prev_sum = row_sum
+            statistics.append(
+                StatisticData(start=start, state=value, sum=round(row_sum, 4))
+            )
+
+        async_add_external_statistics(self.hass, cost_meta, statistics)
+        _LOGGER.info(
+            "Added %d gas cost rows to LTS for %s (%s to %s)",
+            len(statistics),
+            cost_id,
+            statistics[0]["start"].isoformat(),
+            statistics[-1]["start"].isoformat(),
+        )
 
     async def async_record_statistics(
         self,
@@ -1313,15 +1409,19 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self,
         start_date: str | None = None,
         end_date: str | None = None,
+        recompute_gas_cost: bool = False,
     ) -> int:
         """Fetch and import historical data into Long-Term Statistics."""
         async with self._portal_lock:
-            return await self._async_backfill_history(start_date, end_date)
+            return await self._async_backfill_history(
+                start_date, end_date, recompute_gas_cost
+            )
 
     async def _async_backfill_history(
         self,
         start_date: str | None = None,
         end_date: str | None = None,
+        recompute_gas_cost: bool = False,
     ) -> int:
         """Run the backfill; the caller holds the portal lock."""
         now = dt_util.now()
@@ -1435,7 +1535,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 if gas_records:
                     self._gas_data = gas_records
                     self._last_gas_attempt = dt_util.utcnow()
-                    await self.async_record_gas_statistics(gas_records)
+                    await self.async_record_gas_statistics(
+                        gas_records,
+                        is_backfill=True,
+                        recompute_gas_cost=recompute_gas_cost,
+                    )
                     if self._last_valid_data is not None:
                         self._last_valid_data["gas"] = gas_records
                     _LOGGER.info(

@@ -14,3 +14,9 @@ backfill_history:
       example: "2026-10-19"
       selector:
         date:
+    recompute_gas_cost:
+      name: Recompute Gas Cost
+      description: Recalculate stored gas costs with the current rate and monthly charge. Exact portal amounts still win. Off keeps estimates.
+      default: false
+      selector:
+        boolean:

@@ -158,6 +158,10 @@
         "end_date": {
           "name": "End Date",
           "description": "The ending date to backfill to (YYYY-MM-DD). Defaults to today if left empty."
+        },
+        "recompute_gas_cost": {
+          "name": "Recompute Gas Cost",
+          "description": "Recalculate stored gas costs with the current rate and monthly charge. Exact portal amounts still win. Off keeps estimates."
         }
       }
     }

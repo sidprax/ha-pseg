@@ -558,7 +558,7 @@ def test_late_gas_sensor_is_added_once_by_coordinator_listener():
     assert len(gas_entities) == 1
 
 
-def import_all_gas_statistics(records, existing, *, gas_rate):
+def import_all_gas_statistics(records, existing, *, gas_rate, **kwargs):
     """Run gas import with a configured gas rate and collect all written series."""
     entry = MagicMock()
     entry.options = {CONF_GAS_RATE: gas_rate} if gas_rate is not None else {}
@@ -589,7 +589,7 @@ def import_all_gas_statistics(records, existing, *, gas_rate):
     ), patch.object(
         coordinator_module, "async_add_external_statistics", side_effect=capture
     ):
-        asyncio.run(coordinator.async_record_gas_statistics(records))
+        asyncio.run(coordinator.async_record_gas_statistics(records, **kwargs))
     return coordinator, imported
 
 
@@ -651,28 +651,144 @@ def test_gas_cost_statistics_keep_stored_costs_when_rate_changes():
             {"start": datetime(2027, 1, 1, 5, tzinfo=UTC).timestamp(), "state": 30.0, "sum": 145.0},
         ],
     }
-    _, updated = import_all_gas_statistics(records, existing, gas_rate=2.0)
+    _, updated = import_all_gas_statistics(
+        records, existing, gas_rate=2.0, is_backfill=True
+    )
 
     cost_rows = updated["pseg:gas_cost"][1]
     assert [row["state"] for row in cost_rows] == [15.0, 30.0, 60.0]
     assert [row["sum"] for row in cost_rows] == [115.0, 145.0, 205.0]
 
 
-def test_gas_cost_statistics_skip_cost_when_stored_value_is_unreadable(caplog):
-    records = [
-        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
-        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
+GAS_RECORDS_3 = [
+    {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+    {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
+    {"start": date(2027, 1, 2), "end": date(2027, 1, 31), "ccf": 30.0},
+]
+
+
+def stored_gas_costs(*rows):
+    return {"pseg:gas_cost": [
+        {"start": start, "state": state, "sum": total} for start, state, total in rows
+    ]}
+
+
+def test_gas_cost_daily_update_writes_only_newer_periods():
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), 15.0, 115.0),
+        (datetime(2027, 1, 1, 5, tzinfo=UTC), 30.0, 145.0),
+    )
+    _, imported = import_all_gas_statistics(GAS_RECORDS_3, existing, gas_rate=2.0)
+
+    rows = imported["pseg:gas_cost"][1]
+    assert [row["start"] for row in rows] == [datetime(2027, 1, 31, 5, tzinfo=UTC)]
+    assert [(row["state"], row["sum"]) for row in rows] == [(60.0, 205.0)]
+
+
+def test_gas_cost_daily_update_writes_nothing_when_no_newer_period():
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), 15.0, 115.0),
+        (datetime(2027, 1, 1, 5, tzinfo=UTC), 30.0, 145.0),
+        (datetime(2027, 1, 31, 5, tzinfo=UTC), 60.0, 205.0),
+    )
+    _, imported = import_all_gas_statistics(GAS_RECORDS_3, existing, gas_rate=2.0)
+
+    assert "pseg:gas_cost" not in imported
+
+
+def test_gas_cost_daily_update_upgrades_old_estimate_to_exact_amount():
+    records = [dict(record) for record in GAS_RECORDS_3]
+    records[0].update(cost=24.5, is_exact_cost=True)
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), 15.0, 115.0),
+        (datetime(2027, 1, 1, 5, tzinfo=UTC), 30.0, 145.0),
+    )
+    _, imported = import_all_gas_statistics(records, existing, gas_rate=2.0)
+
+    rows = imported["pseg:gas_cost"][1]
+    assert [row["start"] for row in rows] == [
+        datetime(2026, 12, 1, 5, tzinfo=UTC),
+        datetime(2027, 1, 1, 5, tzinfo=UTC),
+        datetime(2027, 1, 31, 5, tzinfo=UTC),
     ]
-    existing = {
-        "pseg:gas_cost": [
-            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "state": None, "sum": 115.0},
-        ],
-    }
+    # Later rows keep their state and shift by the 9.5 upgrade delta.
+    assert [row["state"] for row in rows] == [24.5, 30.0, 60.0]
+    assert [row["sum"] for row in rows] == [124.5, 154.5, 214.5]
+
+
+def test_gas_cost_daily_update_keeps_manual_sum_adjustment_when_upgrading():
+    records = [dict(record) for record in GAS_RECORDS_3[:2]]
+    records[0].update(cost=24.5, is_exact_cost=True)
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), 15.0, 115.0),
+        (datetime(2027, 1, 1, 5, tzinfo=UTC), 30.0, 245.0),
+    )
+    _, imported = import_all_gas_statistics(records, existing, gas_rate=2.0)
+
+    assert [row["sum"] for row in imported["pseg:gas_cost"][1]] == [124.5, 254.5]
+
+
+def test_gas_cost_daily_update_skips_exact_amount_that_already_matches():
+    records = [dict(record) for record in GAS_RECORDS_3[:2]]
+    records[0].update(cost=15.004, is_exact_cost=True)
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), 15.0, 115.0),
+        (datetime(2027, 1, 1, 5, tzinfo=UTC), 30.0, 145.0),
+    )
     _, imported = import_all_gas_statistics(records, existing, gas_rate=2.0)
 
     assert "pseg:gas_cost" not in imported
-    assert "pseg:gas_consumption" in imported
-    assert "skipping the gas cost import" in caplog.text
+
+
+@pytest.mark.parametrize("bad_state", [None, "abc", float("nan"), float("inf")])
+def test_gas_cost_daily_update_recomputes_unreadable_row_without_blocking(
+    bad_state, caplog
+):
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), bad_state, 115.0),
+    )
+    _, imported = import_all_gas_statistics(GAS_RECORDS_3, existing, gas_rate=2.0)
+
+    assert "no readable value" in caplog.text
+    rows = imported["pseg:gas_cost"][1]
+    assert [row["state"] for row in rows] == [20.0, 40.0, 60.0]
+    assert [row["sum"] for row in rows] == [20.0, 60.0, 120.0]
+
+
+def test_gas_cost_backfill_keeps_stored_estimate_despite_unreadable_neighbor(caplog):
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), None, 115.0),
+        (datetime(2027, 1, 1, 5, tzinfo=UTC), 30.0, 145.0),
+    )
+    _, imported = import_all_gas_statistics(
+        GAS_RECORDS_3, existing, gas_rate=2.0, is_backfill=True
+    )
+
+    assert "no readable value" in caplog.text
+    assert [row["state"] for row in imported["pseg:gas_cost"][1]] == [20.0, 30.0, 60.0]
+
+
+def test_gas_cost_backfill_recompute_overwrites_stored_estimates():
+    existing = stored_gas_costs(
+        (datetime(2026, 12, 1, 5, tzinfo=UTC), 15.0, 115.0),
+        (datetime(2027, 1, 1, 5, tzinfo=UTC), 30.0, 145.0),
+    )
+    _, imported = import_all_gas_statistics(
+        GAS_RECORDS_3, existing, gas_rate=2.0, is_backfill=True, recompute_gas_cost=True
+    )
+
+    assert [row["state"] for row in imported["pseg:gas_cost"][1]] == [20.0, 40.0, 60.0]
+
+
+def test_gas_cost_backfill_recompute_still_uses_exact_portal_cost():
+    records = [dict(record) for record in GAS_RECORDS_3[:1]]
+    records[0].update(cost=24.5, is_exact_cost=True)
+    existing = stored_gas_costs((datetime(2026, 12, 1, 5, tzinfo=UTC), 15.0, 115.0))
+    _, imported = import_all_gas_statistics(
+        records, existing, gas_rate=2.0, is_backfill=True, recompute_gas_cost=True
+    )
+
+    assert [row["state"] for row in imported["pseg:gas_cost"][1]] == [24.5]
 
 
 def test_gas_cost_statistics_replace_stored_estimate_with_portal_cost():
@@ -688,7 +804,9 @@ def test_gas_cost_statistics_replace_stored_estimate_with_portal_cost():
             {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "state": 15.0, "sum": 115.0},
         ],
     }
-    _, imported = import_all_gas_statistics([record], existing, gas_rate=2.0)
+    _, imported = import_all_gas_statistics(
+        [record], existing, gas_rate=2.0, is_backfill=True
+    )
 
     assert [row["state"] for row in imported["pseg:gas_cost"][1]] == [24.5]
 
@@ -1225,8 +1343,37 @@ def test_backfill_history_also_backfills_gas_when_gas_service_discovered():
         coordinator.client.fetch_gas_data.assert_called_once()
         months_arg = coordinator.client.fetch_gas_data.call_args.args[0]
         assert months_arg >= 24
-        coordinator.async_record_gas_statistics.assert_awaited_once_with(gas_records)
+        coordinator.async_record_gas_statistics.assert_awaited_once_with(
+            gas_records, is_backfill=True, recompute_gas_cost=False
+        )
         assert coordinator._gas_data == gas_records
         assert coordinator._last_valid_data["gas"] == gas_records
+
+    asyncio.run(run())
+
+
+def test_backfill_history_passes_recompute_gas_cost_to_gas_import():
+    async def run():
+        coordinator = make_coordinator([{"type_id": 4, "label": "Natural Gas"}])
+        coordinator.discovered_services = [{"type_id": 4, "label": "Natural Gas"}]
+        coordinator.client.fetch_history_range.return_value = [
+            {"date": "2026-12-01", "kwh": 20.0, "cost": 5.0},
+        ]
+        gas_records = [
+            {"start": date(2026, 10, 29), "end": date(2026, 11, 30), "ccf": 89.73},
+        ]
+        coordinator.client.fetch_gas_data.return_value = gas_records
+        coordinator.async_record_statistics = AsyncMock(return_value=1)
+        coordinator.async_record_gas_statistics = AsyncMock()
+        coordinator.async_set_updated_data = MagicMock()
+        coordinator._last_valid_data = {}
+
+        await coordinator.async_backfill_history(
+            "2026-10-01", "2026-12-14", recompute_gas_cost=True
+        )
+
+        coordinator.async_record_gas_statistics.assert_awaited_once_with(
+            gas_records, is_backfill=True, recompute_gas_cost=True
+        )
 
     asyncio.run(run())
