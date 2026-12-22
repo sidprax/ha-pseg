@@ -240,6 +240,72 @@ class TestParseChartData(unittest.TestCase):
         self.assertEqual(res["effective_rate"], 0.185)
         self.assertEqual(res["latest_cost"], 1.85)
 
+    def test_chart_meter_series_summary_multi_meter_and_solar(self):
+        data = {
+            "Data": {
+                "series": [
+                    {
+                        "name": "Meter #100g",
+                        "data": [
+                            {"x": 1782907200000, "y": 0.0, "hs": {"start": "07/01/2026"}},
+                            {"x": 1782910800000, "y": None, "hs": {"start": "07/01/2026"}},
+                        ],
+                    },
+                    {
+                        "name": "Meter #100",
+                        "data": [
+                            {"x": 1782907200000, "y": 2.5, "hs": {"start": "07/01/2026"}},
+                        ],
+                    },
+                    {
+                        "name": "Meter #100",
+                        "data": [
+                            {"x": 1782907200000, "y": -1.0, "hs": {"start": "07/01/2026"}},
+                        ],
+                    },
+                    {
+                        "name": "Temperature",
+                        "data": [
+                            {"x": 1782907200000, "y": 72.0, "tr": "65-75"},
+                        ],
+                    },
+                ]
+            }
+        }
+        res = self.client._parse_chart_data(data)
+        self.assertEqual(
+            res["chart_meter_series"],
+            [
+                {
+                    "meter": "Meter #100g",
+                    "meter_index": 1,
+                    "point_count": 2,
+                    "non_null_count": 1,
+                    "has_positive": False,
+                    "has_negative": False,
+                    "selected": False,
+                },
+                {
+                    "meter": "Meter #100",
+                    "meter_index": 2,
+                    "point_count": 1,
+                    "non_null_count": 1,
+                    "has_positive": True,
+                    "has_negative": False,
+                    "selected": True,
+                },
+                {
+                    "meter": "Meter #100",
+                    "meter_index": 2,
+                    "point_count": 1,
+                    "non_null_count": 1,
+                    "has_positive": False,
+                    "has_negative": True,
+                    "selected": True,
+                },
+            ],
+        )
+
     def test_auth_redirect_detection(self):
         data = {
             "AjaxResults": [

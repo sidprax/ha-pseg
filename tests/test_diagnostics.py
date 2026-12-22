@@ -233,6 +233,58 @@ class TestDiagnostics(unittest.TestCase):
         self.assertIsNone(result["coordinator"]["gas_rate"])
         self.assertNotIn("000000000007", json.dumps(result))
 
+    def test_chart_meter_series_redacts_meter_names_and_keeps_summary(self):
+        entry = addon_entry()
+        coordinator = loaded_coordinator(entry)
+        coordinator.data["chart_meter_series"] = [
+            {
+                "meter": "Meter #99999999g",
+                "meter_index": 1,
+                "point_count": 24,
+                "non_null_count": 24,
+                "has_positive": False,
+                "has_negative": False,
+                "selected": False,
+            },
+            {
+                "meter": "Meter #99999999",
+                "meter_index": 2,
+                "point_count": 24,
+                "non_null_count": 22,
+                "has_positive": True,
+                "has_negative": False,
+                "selected": True,
+            },
+        ]
+
+        result = run(make_hass({entry.entry_id: coordinator}), entry)
+
+        self.assert_no_secrets(result)
+        self.assertNotIn("99999999", json.dumps(result))
+        self.assertEqual(
+            result["coordinator"]["data"]["chart_meter_series"],
+            [
+                {
+                    "meter": REDACTED,
+                    "meter_index": 1,
+                    "point_count": 24,
+                    "non_null_count": 24,
+                    "has_positive": False,
+                    "has_negative": False,
+                    "selected": False,
+                },
+                {
+                    "meter": REDACTED,
+                    "meter_index": 2,
+                    "point_count": 24,
+                    "non_null_count": 22,
+                    "has_positive": True,
+                    "has_negative": False,
+                    "selected": True,
+                },
+            ],
+        )
+
     def test_auth_server_url_never_leaks_credentials(self):
         cases = {
             "http://127.0.0.1:8000": "http://127.0.0.1:8000",

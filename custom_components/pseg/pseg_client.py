@@ -768,6 +768,26 @@ class PsegClient:
 
         nav_series = series_list[0].get("data", [])
         meter_series, received_series = select_meter_series_pair(series_list)
+        chart_meter_series: list[dict[str, Any]] = []
+        meter_index_by_name: dict[str, int] = {}
+        for s in series_list:
+            if not isinstance(s, dict):
+                continue
+            name = str(s.get("name") or "")
+            if "Meter" not in name:
+                continue
+            if name not in meter_index_by_name:
+                meter_index_by_name[name] = len(meter_index_by_name) + 1
+            vals = _series_values(s)
+            chart_meter_series.append({
+                "meter": name,
+                "meter_index": meter_index_by_name[name],
+                "point_count": len(s.get("data") or []),
+                "non_null_count": len(vals),
+                "has_positive": any(v > 0 for v in vals),
+                "has_negative": any(v < 0 for v in vals),
+                "selected": s is meter_series or s is received_series,
+            })
         temp_series = {}
 
         for s in series_list:
@@ -883,6 +903,7 @@ class PsegClient:
 
         return {
             "meter": meter_name,
+            "chart_meter_series": chart_meter_series,
             "last_updated": datetime.now(timezone.utc).isoformat(),
             "latest_date": latest_record["date"],
             "latest_kwh": latest_record["kwh"],
