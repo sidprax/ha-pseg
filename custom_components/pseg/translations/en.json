@@ -130,13 +130,13 @@
         "description": "Configure rate overrides and companion authentication service settings.",
         "data": {
           "electric_rate": "Custom Electricity Rate ($/kWh, leave empty for auto-derived 7-day average)",
-          "gas_rate": "Custom Gas Rate ($/CCF, optional)",
+          "gas_rate": "Custom Gas Rate ($/therm or $/CCF, optional)",
           "gas_monthly_charge": "Gas Monthly Base Charge ($/month, optional)",
           "auth_server_url": "Companion Auth Server URL (Optional, for automated sign-in only)",
           "keep_alive": "Keep Session Alive"
         },
         "data_description": {
-          "gas_rate": "Optional fallback in $/CCF for gas cost tracking when MyMeter does not provide portal Dollar ($) billing data (for example on invited secondary accounts without billing access). Primary PSE&G accounts automatically use portal Dollar ($) figures when available.",
+          "gas_rate": "Optional fallback for gas cost tracking when MyMeter does not provide portal Dollar ($) billing data (for example on invited secondary accounts without billing access). Primary PSE&G accounts automatically use portal Dollar ($) figures when available. Enter $/therm for PSE&G NJ, or $/CCF for utilities that report true CCF. To get the PSE&G NJ rate, add up the per-therm delivery, balancing and supply charges on a bill and divide by the therms billed. Leave out the monthly service charge; it goes in Gas Monthly Base Charge.",
           "gas_monthly_charge": "Optional fixed monthly gas service charge in $/month added to Custom Gas Rate and prorated by billing-period days (period_days / 30). Useful for utilities with a fixed monthly meter charge (e.g. ~$8.05/month on PSE&G NJ RSG).",
           "keep_alive": "Sends a small request to MyMeter every 4 to 5 minutes so the session doesn't time out between updates (it ends after about 10 minutes without requests). Needed for browser session cookies; with the companion add-on, an expired session is signed in again automatically instead."
         }
