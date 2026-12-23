@@ -19,6 +19,7 @@ from custom_components.pseg.gas import (
     parse_gas_cost_data,
     parse_gas_data,
     parse_gas_dollar_usage_type,
+    parse_gas_meters,
 )
 from custom_components.pseg.pseg_client import (
     PsegAuthError,
@@ -85,6 +86,18 @@ def test_parse_uses_latest_meter_when_all_readings_are_zero():
     ]
 
     assert parse_gas_data(chart)[0]["meter"] == "000000000010 (PGBRSGH)"
+
+
+def test_parse_gas_meters_returns_every_meter_sorted():
+    chart = fixture("chartdata_gas_nonzero.json")
+    for series in chart["Data"]["series"]:
+        series["data"] = list(reversed(series.get("data") or []))
+
+    meters = parse_gas_meters(chart)
+    assert len({records[0]["meter"] for records in meters}) == len(meters) == 2
+    for records in meters:
+        assert records == sorted(records, key=lambda record: record["start"])
+    assert parse_gas_data(chart) in meters
 
 
 def test_parse_rejects_missing_series():

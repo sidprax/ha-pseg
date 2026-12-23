@@ -45,6 +45,7 @@ from custom_components.pseg.pseg_client import (
     PsegClient,
     PsegAuthError,
     PsegConnectionError,
+    group_meter_series,
     point_value,
     portal_time_to_utc,
     select_meter_series,
@@ -139,6 +140,19 @@ class TestSelectMeterSeries(unittest.TestCase):
         first = {"name": "Meter #1", "data": [{"x": 1, "y": 0.0}]}
         second = {"name": "Meter #2", "data": [{"x": 1, "y": 0.0}]}
         self.assertIs(select_meter_series([first, second]), first)
+
+    def test_group_returns_every_meter_with_readings(self):
+        empty = {"name": "Meter #1", "data": [{"x": 1, "y": None}]}
+        plain = {"name": "Meter #2", "data": [{"x": 1, "y": 1.5}]}
+        received = {"name": "Meter #3", "data": [{"x": 1, "y": -2.0}]}
+        delivered = {"name": "Meter #3", "data": [{"x": 1, "y": 0.5}]}
+        temperature = {"name": "Temperature", "data": [{"x": 1, "y": 60}]}
+        meters = group_meter_series([temperature, empty, received, plain, delivered])
+        self.assertEqual([meter.name for meter in meters], ["Meter #3", "Meter #2"])
+        self.assertIs(meters[0].delivered, delivered)
+        self.assertIs(meters[0].received, received)
+        self.assertIs(meters[1].delivered, plain)
+        self.assertEqual(meters[1].received, {})
 
     def test_falls_back_to_legacy_meter_name(self):
         meter = {"name": "PSE&G Electric Meter", "data": [{"y": 1.5}]}

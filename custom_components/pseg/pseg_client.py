@@ -11,7 +11,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NamedTuple, Optional
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -103,40 +103,36 @@ def _series_values(series: dict[str, Any]) -> list[float]:
     return values
 
 
-def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Select the (delivered, received) meter series pair from chart data.
+class MeterSeries(NamedTuple):
+    """The chart series of one meter."""
+
+    name: str
+    delivered: dict[str, Any]
+    received: dict[str, Any]
+    values: list[float]
+
+
+def group_meter_series(series_list: list[dict[str, Any]]) -> list[MeterSeries]:
+    """Return every meter with readings, in the portal's order.
 
     Net-metered solar accounts expose two series with the same "Meter #..." name:
     one with non-negative delivered values and one with non-positive received (grid
-    export) values. Non-solar accounts expose a single series per meter, returning
-    ({}, ) for received.
-
-    Accounts with several meters use the first one with usage, then the first one
-    with any non-zero reading (export only), then the first one with readings.
+    export) values. Non-solar accounts expose a single series per meter, so received
+    is empty.
     """
-    meters = [
-        series
-        for series in series_list
-        if isinstance(series, dict)
-        and str(series.get("name") or "").startswith("Meter #")
-    ]
-
     grouped: dict[str, list[tuple[dict[str, Any], list[float]]]] = {}
-    for meter in meters:
-        vals = _series_values(meter)
+    for series in series_list:
+        if not isinstance(series, dict):
+            continue
+        name = str(series.get("name") or "")
+        if not name.startswith("Meter #"):
+            continue
+        vals = _series_values(series)
         if vals:
-            name = str(meter.get("name") or "")
-            grouped.setdefault(name, []).append((meter, vals))
+            grouped.setdefault(name, []).append((series, vals))
 
-    def _rank(item: tuple[str, list[tuple[dict[str, Any], list[float]]]]) -> int:
-        readings = [v for _, vals in item[1] for v in vals]
-        if any(v > 0 for v in readings):
-            return 0
-        return 1 if any(v < 0 for v in readings) else 2
-
-    if grouped:
-        # min() keeps the portal's order for meters of the same rank.
-        name, entries = min(grouped.items(), key=_rank)
+    meters = []
+    for name, entries in grouped.items():
         delivered = next(
             (m for m, vals in entries if all(v >= 0 for v in vals) and any(v > 0 for v in vals)),
             next(
@@ -148,8 +144,28 @@ def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[st
             (m for m, vals in entries if m is not delivered and all(v <= 0 for v in vals) and any(v < 0 for v in vals)),
             {},
         )
-        _LOGGER.info("Selected PSE&G meter: %s (has_return=%s)", name, bool(received))
-        return delivered, received
+        values = [v for _, vals in entries for v in vals]
+        meters.append(MeterSeries(name, delivered, received, values))
+    return meters
+
+
+def select_meter_series_pair(series_list: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Select the (delivered, received) meter series pair from chart data.
+
+    Accounts with several meters use the first one with usage, then the first one
+    with any non-zero reading (export only), then the first one with readings.
+    """
+
+    def _rank(meter: MeterSeries) -> int:
+        if any(v > 0 for v in meter.values):
+            return 0
+        return 1 if any(v < 0 for v in meter.values) else 2
+
+    if meters := group_meter_series(series_list):
+        # min() keeps the portal's order for meters of the same rank.
+        selected = min(meters, key=_rank)
+        _LOGGER.info("Selected PSE&G meter: %s (has_return=%s)", selected.name, bool(selected.received))
+        return selected.delivered, selected.received
 
     for series in series_list:
         if isinstance(series, dict) and "Meter" in str(series.get("name") or ""):
