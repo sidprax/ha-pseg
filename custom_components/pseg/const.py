@@ -46,6 +46,10 @@ SERVICE_TYPE_GAS = 4
 PORTAL_SERVICE_TYPES = {
     PORTAL_URL_NJ: SERVICE_TYPE_ELECTRIC,
 }
+KWH_PER_THERM = 29.3071
+# Portals whose gas "CCF" values are confirmed to be therms. Explicit allowlist:
+# Other portals get no gas energy statistic because their CCF may be true volume.
+GAS_THERM_PORTALS = frozenset({PORTAL_URL_NJ})
 DEFAULT_ELECTRIC_RATE = 0.247
 
 MFA_METHOD_SMS = "sms"
