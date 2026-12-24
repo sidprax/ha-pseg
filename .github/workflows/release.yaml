@@ -1,0 +1,26 @@
+name: Release MyMeter ZIP Asset
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release_zip:
+    name: Build and upload mymeter.zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Build mymeter.zip
+        run: git archive --format=zip --output="$GITHUB_WORKSPACE/mymeter.zip" HEAD:custom_components/pseg
+
+      - name: Upload mymeter.zip to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "$GITHUB_WORKSPACE/mymeter.zip" --clobber
