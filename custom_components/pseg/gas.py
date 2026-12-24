@@ -70,8 +70,8 @@ def parse_gas_dollar_usage_type(chart_response: Any) -> str | None:
     return None
 
 
-def parse_gas_data(data: Any) -> list[dict[str, Any]]:
-    """Choose the best gas meter series and return its valid billing periods."""
+def parse_gas_meters(data: Any) -> list[list[dict[str, Any]]]:
+    """Return the valid billing periods of every gas meter series, sorted by start date."""
     chart_data = data.get("Data") if isinstance(data, dict) else None
     series_list = chart_data.get("series") if isinstance(chart_data, dict) else None
     if not isinstance(series_list, list):
@@ -104,8 +104,13 @@ def parse_gas_data(data: Any) -> list[dict[str, Any]]:
                 "meter": meter,
             })
         if records:
-            candidates.append(records)
+            candidates.append(sorted(records, key=lambda record: record["start"]))
+    return candidates
 
+
+def parse_gas_data(data: Any) -> list[dict[str, Any]]:
+    """Choose the best gas meter series and return its valid billing periods."""
+    candidates = parse_gas_meters(data)
     if not candidates:
         return []
 
@@ -113,11 +118,7 @@ def parse_gas_data(data: Any) -> list[dict[str, Any]]:
         records for records in candidates
         if any(record["ccf"] > 0 for record in records)
     ]
-    selected = max(
-        positive or candidates,
-        key=lambda records: max(record["start"] for record in records),
-    )
-    return sorted(selected, key=lambda record: record["start"])
+    return max(positive or candidates, key=lambda records: records[-1]["start"])
 
 
 def parse_gas_cost_data(
