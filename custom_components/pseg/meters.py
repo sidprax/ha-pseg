@@ -3,8 +3,217 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Iterable, Mapping
+from datetime import date, datetime, timedelta
+from typing import Any, NamedTuple
+
+from .const import (
+    CONF_ELECTRIC_METER_NEXT_SLOT,
+    CONF_ELECTRIC_METER_SLOTS,
+    DOMAIN,
+    SERVICE_TYPE_ELECTRIC,
+)
+
+# The parts of a meter's chart data that are recorded as statistics.
+RECORDED_SERIES = ("hourly_records", "history_14d", "return_hourly_records")
+
+
+class ElectricStatisticIds(NamedTuple):
+    """Statistic IDs and metadata names for one electric meter slot."""
+
+    consumption_id: str
+    cost_id: str
+    consumption_name: str
+    cost_name: str
+    return_id: str
+    comp_id: str
+    return_name: str
+    comp_name: str
+
+
+def slot_suffix(slot: int) -> str:
+    """Return the ID suffix for a slot (empty for slot 1, '_n' for slot n >= 2)."""
+    return "" if slot == 1 else f"_{slot}"
+
+
+def slot_name_suffix(slot: int) -> str:
+    """Return the display name suffix for a slot (empty for slot 1, ' n' for slot n >= 2)."""
+    return "" if slot == 1 else f" {slot}"
+
+
+def electric_statistic_ids(slot: int) -> ElectricStatisticIds:
+    """Return the external statistic IDs and names for an electric meter slot."""
+    suffix = slot_suffix(slot)
+    name_suffix = slot_name_suffix(slot)
+    return ElectricStatisticIds(
+        consumption_id=f"{DOMAIN}:electricity_consumption{suffix}",
+        cost_id=f"{DOMAIN}:electricity_cost{suffix}",
+        consumption_name=f"PSE&G Electricity Consumption{name_suffix}",
+        cost_name=f"PSE&G Electricity Cost{name_suffix}",
+        return_id=f"{DOMAIN}:electricity_return{suffix}",
+        comp_id=f"{DOMAIN}:electricity_return_compensation{suffix}",
+        return_name=f"PSE&G Electricity Returned{name_suffix}",
+        comp_name=f"PSE&G Electricity Return Compensation{name_suffix}",
+    )
+
+
+def extract_electric_meters(services: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return all discovered electric meters (active and inactive) from services."""
+    electric = next(
+        (
+            service
+            for service in services
+            if isinstance(service, Mapping)
+            and str(service.get("label") or "").casefold() == "electric"
+        ),
+        None,
+    )
+    if electric is None:
+        electric = next(
+            (
+                service
+                for service in services
+                if isinstance(service, Mapping)
+                and service.get("type_id") == SERVICE_TYPE_ELECTRIC
+            ),
+            None,
+        )
+    if not electric:
+        return []
+    meters = electric.get("meters")
+    if not isinstance(meters, list):
+        return []
+    return [dict(m) for m in meters if isinstance(m, Mapping)]
+
+
+def filter_electric_series_names(series_names: Iterable[str]) -> list[str]:
+    """Return only electric meter chart series names ('Meter #...')."""
+    return [
+        name
+        for name in series_names
+        if isinstance(name, str) and name.startswith("Meter #")
+    ]
+
+
+def meter_title(
+    meter: Mapping[str, Any],
+    all_meters: Iterable[Mapping[str, Any]],
+) -> str:
+    """Return 'Meter <number>', plus the rate code if another meter shares the number."""
+    number = str(meter["meter_number"]).strip()
+    target_id = str(meter.get("internal_id") or "")
+    number_folded = number.casefold()
+    duplicate = False
+    for other in all_meters:
+        if not isinstance(other, Mapping):
+            continue
+        other_number = str(other.get("meter_number") or "").strip().casefold()
+        other_id = str(other.get("internal_id") or "")
+        if other_number == number_folded and other_id != target_id:
+            duplicate = True
+            break
+    rate_code = (meter.get("rate_code") or "").strip()
+    if duplicate and rate_code:
+        return f"Meter {number} - {rate_code}"
+    return f"Meter {number}"
+
+
+def allocate_meter_slot(
+    entry_data: Mapping[str, Any], internal_id: str
+) -> tuple[int, dict[str, int], int]:
+    """Return (slot, updated_slots, updated_next_slot) for adding an electric meter.
+
+    Reuses the meter's previous slot if it was ever configured on this account;
+    otherwise assigns next_slot and increments next_slot.
+    """
+    raw_slots = entry_data.get(CONF_ELECTRIC_METER_SLOTS) or {}
+    slots: dict[str, int] = {str(k): int(v) for k, v in raw_slots.items()}
+    raw_next = entry_data.get(CONF_ELECTRIC_METER_NEXT_SLOT)
+    next_slot = max(int(raw_next) if raw_next is not None else 1, max(slots.values(), default=0) + 1)
+    if internal_id in slots:
+        slot = slots[internal_id]
+        next_slot = max(next_slot, slot + 1)
+    else:
+        slot = next_slot
+        slots[internal_id] = slot
+        next_slot = slot + 1
+    return slot, slots, next_slot
+
+
+def move_meter_slot(
+    entry_data: Mapping[str, Any],
+    old_internal_id: str,
+    new_internal_id: str,
+    slot: int,
+) -> tuple[dict[str, int], int]:
+    """Move an existing slot from old_internal_id to new_internal_id.
+
+    Removes old_internal_id from the slot map so re-adding it later gets a new slot.
+    If new_internal_id previously held another slot, that slot number is dropped and
+    next_slot is never lowered, so that old slot number is never reused.
+    """
+    raw_slots = entry_data.get(CONF_ELECTRIC_METER_SLOTS) or {}
+    slots: dict[str, int] = {str(k): int(v) for k, v in raw_slots.items()}
+    raw_next = entry_data.get(CONF_ELECTRIC_METER_NEXT_SLOT)
+    next_slot = max(
+        int(raw_next) if raw_next is not None else 1,
+        max(slots.values(), default=0) + 1,
+        slot + 1,
+    )
+    slots.pop(old_internal_id, None)
+    slots[new_internal_id] = int(slot)
+    return slots, next_slot
+
+
+def portal_date(value: Any) -> date | None:
+    """Parse a date from the portal's meter list."""
+    try:
+        return datetime.strptime(str(value), "%m/%d/%Y").date()
+    except ValueError:
+        return None
+
+
+def ran_alongside(old_meter: Mapping[str, Any] | None, new_meter: Mapping[str, Any]) -> bool:
+    """Return True if the new meter was already in use well before the old one ended.
+
+    Such a meter is a second meter, not the replacement of the old one. Without
+    both dates there is no evidence for that, so the result is False.
+    """
+    ended = portal_date((old_meter or {}).get("end_date"))
+    started = portal_date(new_meter.get("start_date"))
+    return bool(ended and started and started < ended - timedelta(days=7))
+
+
+def append_readings(
+    earlier: Mapping[str, list[dict[str, Any]]], payload: Mapping[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    """Return the readings to record: The earlier meter's, then the newer ones of payload."""
+    result = {}
+    for key in RECORDED_SERIES:
+        old, new = earlier.get(key) or [], payload.get(key) or []
+        if old:
+            field = "start" if old[-1].get("start") else "date"
+            last = max(r[field] for r in old if r.get(field))
+            new = [r for r in new if r.get(field) and r[field] > last]
+        result[key] = [*old, *new]
+    return result
+
+
+def is_ambiguous_meter_match(
+    meter_number: str,
+    matches: Mapping[str, str | None],
+    electric_series_names: Iterable[str],
+) -> bool:
+    """Return True if an unmatched electric series in the chart has this meter number."""
+    matched_names = {name for name in matches.values() if name is not None}
+    target = str(meter_number).strip().casefold()
+    for name in electric_series_names:
+        if name in matched_names:
+            continue
+        parts = split_series_name(name)
+        if parts and parts[0].casefold() == target:
+            return True
+    return False
 
 
 def split_series_name(name: str) -> tuple[str, str] | None:
@@ -31,15 +240,19 @@ def rate_tokens(rate: str | None) -> frozenset[str]:
 
 
 def match_meter_series(
-    meters: Iterable[dict[str, Any]], series_names: Iterable[str]
+    meters: Iterable[Mapping[str, Any]],
+    series_names: Iterable[str],
+    *,
+    all_known: bool = True,
 ) -> dict[str, str | None]:
     """Return the chart series name for each meter's internal_id, or None.
 
     Pass all meters from discovery, including inactive ones, because a meter
     number can only be trusted if no other meter shares it. The rate is compared
-    only if a number has several meters or series. A meter without a unique match gets None instead of
-    a guess. Net-metered accounts have two series with the same name, which count
-    as one.
+    only if a number has several meters or series, or if all_known is False: Then
+    the list may lack a meter that shares the number. A meter without a unique
+    match gets None instead of a guess. Net-metered accounts have two series with
+    the same name, which count as one.
     """
     meters_by_number: dict[str, dict[str, frozenset[str]]] = {}
     for meter in meters:
@@ -57,7 +270,7 @@ def match_meter_series(
     result: dict[str, str | None] = {}
     for number, rates in meters_by_number.items():
         series = series_by_number.get(number, {})
-        if len(rates) == 1 and len(series) == 1:
+        if all_known and len(rates) == 1 and len(series) == 1:
             result[next(iter(rates))] = next(iter(series))
         else:
             result.update(_match_by_rate(rates, series))

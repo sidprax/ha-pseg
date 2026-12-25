@@ -257,3 +257,90 @@ test("gas consumption card renders multi-period history and supports dollar togg
   assert.match(dollarHtml, /99\.91/);
   assert.match(dollarHtml, /\$100/);
 });
+
+test("migrated meter device resolves status and next_update through via_device_id", () => {
+  const { Card } = browser();
+  const nextIso = new Date(Date.now() + 3600000).toISOString();
+  const hass = {
+    states: {
+      "sensor.pseg_electricity_consumption": reading("11111111"),
+      "sensor.pseg_electricity_consumption_2": reading("22222222"),
+      "sensor.pseg_connection_status": { state: "auth_required", attributes: {} },
+      "sensor.pseg_next_update": { state: nextIso, attributes: {} },
+    },
+    entities: {
+      "sensor.pseg_electricity_consumption": {
+        entity_id: "sensor.pseg_electricity_consumption",
+        device_id: "meter1",
+      },
+      "sensor.pseg_electricity_consumption_2": {
+        entity_id: "sensor.pseg_electricity_consumption_2",
+        device_id: "meter2",
+      },
+      "sensor.pseg_connection_status": {
+        entity_id: "sensor.pseg_connection_status",
+        device_id: "account1",
+      },
+      "sensor.pseg_next_update": {
+        entity_id: "sensor.pseg_next_update",
+        device_id: "account1",
+      },
+    },
+    devices: {
+      account1: { id: "account1", via_device_id: null },
+      meter1: { id: "meter1", via_device_id: "account1" },
+      meter2: { id: "meter2", via_device_id: "account1" },
+    },
+  };
+
+  assert.match(render(Card, "sensor.pseg_electricity_consumption", hass), new RegExp(EXPIRED));
+  assert.match(render(Card, "sensor.pseg_electricity_consumption_2", hass), new RegExp(EXPIRED));
+
+  const card = new Card();
+  card.setConfig({ entity: "sensor.pseg_electricity_consumption_2", show_next_update: true });
+  card.hass = hass;
+  assert.match(card.shadowRoot.innerHTML, /↻/);
+});
+
+test("two migrated accounts never cross-show connection status across via_device_id", () => {
+  const { Card } = browser();
+  const hass = {
+    states: {
+      "sensor.pseg_electricity_consumption": reading("11111111"),
+      "sensor.pseg_electricity_consumption_2": reading("22222222"),
+      "sensor.pseg_connection_status": { state: "auth_required", attributes: {} },
+      "sensor.pseg_connection_status_2": { state: "connected", attributes: {} },
+    },
+    entities: {
+      "sensor.pseg_electricity_consumption": {
+        entity_id: "sensor.pseg_electricity_consumption",
+        device_id: "acc1_meter1",
+      },
+      "sensor.pseg_electricity_consumption_2": {
+        entity_id: "sensor.pseg_electricity_consumption_2",
+        device_id: "acc2_meter1",
+      },
+      "sensor.pseg_connection_status": {
+        entity_id: "sensor.pseg_connection_status",
+        device_id: "account1",
+      },
+      "sensor.pseg_connection_status_2": {
+        entity_id: "sensor.pseg_connection_status_2",
+        device_id: "account2",
+      },
+    },
+    devices: {
+      account1: { id: "account1", via_device_id: null },
+      acc1_meter1: { id: "acc1_meter1", via_device_id: "account1" },
+      account2: { id: "account2", via_device_id: null },
+      acc2_meter1: { id: "acc2_meter1", via_device_id: "account2" },
+    },
+  };
+
+  assert.match(render(Card, "sensor.pseg_electricity_consumption", hass), new RegExp(EXPIRED));
+  assert.doesNotMatch(render(Card, "sensor.pseg_electricity_consumption_2", hass), new RegExp(EXPIRED));
+
+  // Even if account 2 has no status entity, it must never fall back to account 1
+  delete hass.entities["sensor.pseg_connection_status_2"];
+  assert.doesNotMatch(render(Card, "sensor.pseg_electricity_consumption_2", hass), new RegExp(EXPIRED));
+});

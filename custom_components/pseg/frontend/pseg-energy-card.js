@@ -112,16 +112,27 @@ class PsegEnergyCard extends HTMLElement {
   // Find this account's own copy of a PSE&G sensor such as "connection_status".
   // A second account's sensors get a "_2" suffix, so the fixed ID would show
   // the first account's status on the second account's card.
+  // After migration, electric meter entities live on a meter device whose
+  // via_device_id points to the account device holding status and next_update.
   _accountEntity(key) {
     const fixedId = `sensor.pseg_${key}`;
     const entities = this._hass && this._hass.entities;
     const own = entities && entities[this._entityId || this.config.entity];
     if (!own || !own.device_id) return fixedId;
     const pattern = new RegExp(`^sensor\\.pseg_${key}(_\\d+)?$`);
-    const match = Object.values(entities).find(
+    const allEntities = Object.values(entities);
+    const sameDevice = allEntities.find(
       (e) => e.device_id === own.device_id && pattern.test(e.entity_id)
     );
-    return match ? match.entity_id : null;
+    if (sameDevice) return sameDevice.entity_id;
+    const devices = this._hass && this._hass.devices;
+    const ownDevice = devices && devices[own.device_id];
+    const parentDeviceId = ownDevice && ownDevice.via_device_id;
+    if (!parentDeviceId) return null;
+    const parentMatch = allEntities.find(
+      (e) => e.device_id === parentDeviceId && pattern.test(e.entity_id)
+    );
+    return parentMatch ? parentMatch.entity_id : null;
   }
 
   getGridOptions() {

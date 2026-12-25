@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 import logging
 from pathlib import Path
 from typing import Any
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntry,
+    ConfigEntryChange,
+)
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.components.frontend import add_extra_js_url
 import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType
 
 from .const import CONF_COOKIE, DOMAIN, KEEPALIVE_RETRY_SECONDS
 from .coordinator import (
     PsegDataUpdateCoordinator,
+    async_delete_electric_meter_issues,
     keep_alive_enabled,
     next_keep_alive_delay,
 )
@@ -113,6 +120,22 @@ def _async_register_backfill_service(hass: HomeAssistant) -> None:
         hass.services.async_register(DOMAIN, "backfill_history", _backfill)
 
 
+def _subentries_snapshot(entry: ConfigEntry) -> dict[str, dict[str, Any]]:
+    """Capture subentry IDs and data so entry.data-only updates do not trigger reloads."""
+    raw = getattr(entry, "subentries", None)
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        sub_id: {
+            "subentry_type": getattr(sub, "subentry_type", None),
+            "unique_id": getattr(sub, "unique_id", None),
+            "title": getattr(sub, "title", None),
+            "data": dict(sub.data) if isinstance(getattr(sub, "data", None), Mapping) else {},
+        }
+        for sub_id, sub in raw.items()
+    }
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up PSE&G from a config entry."""
     hass.data.setdefault(DOMAIN, {})
@@ -130,12 +153,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator.status = "auth_required"
         raise
 
+    # Snapshot subentries after first refresh (which may have migrated the entry before
+    # platform setup) so only subsequent subentry changes schedule a reload.
+    initial_subentries = _subentries_snapshot(entry)
+
     _async_register_backfill_service(hass)
 
     if keep_alive_enabled(entry.data, entry.options):
         _async_start_keep_alive(hass, entry, coordinator)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    reload_scheduled = False
+
+    @callback
+    def _async_handle_entry_change(
+        change: ConfigEntryChange, changed_entry: ConfigEntry
+    ) -> None:
+        nonlocal reload_scheduled
+        if changed_entry.entry_id != entry.entry_id:
+            return
+        if change != ConfigEntryChange.UPDATED:
+            return
+        current = _subentries_snapshot(changed_entry)
+        for removed_id in set(initial_subentries) - set(current):
+            async_delete_electric_meter_issues(hass, entry.entry_id, removed_id)
+        if current == initial_subentries or reload_scheduled:
+            return
+        reload_scheduled = True
+        if coordinator.in_update:
+            coordinator.request_reload_after_update()
+        else:
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_CONFIG_ENTRY_CHANGED, _async_handle_entry_change
+        )
+    )
 
     return True
 
@@ -181,7 +236,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a PSE&G config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if coordinator is not None:
+            coordinator.async_clear_electric_meter_issues()
         if not hass.data[DOMAIN]:
             hass.services.async_remove(DOMAIN, "backfill_history")
 
