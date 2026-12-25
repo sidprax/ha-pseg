@@ -53,7 +53,7 @@ def _meter_device_info(entry: ConfigEntry, slot: int, meter_number: str | None) 
     """Return the device details of one electric meter."""
     return {
         "identifiers": {(DOMAIN, f"{entry.entry_id}_meter_{slot}")},
-        "name": f"PSE&G Electric Meter{slot_name_suffix(slot)}",
+        "name": f"MyMeter{slot_name_suffix(slot)}",
         "manufacturer": "Public Service Enterprise Group",
         "model": "Smart AMI Meter",
         "serial_number": meter_number,

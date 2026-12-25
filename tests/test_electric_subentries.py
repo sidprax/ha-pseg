@@ -1457,6 +1457,59 @@ def test_unmatched_subentry_retries_discovery_after_24h(monkeypatch):
     assert coord.subentry_match_status == {"sub1": True}
 
 
+def test_replacement_is_found_within_a_day_while_old_meter_is_still_in_chart(monkeypatch):
+    """The daily discovery finds a swap although the old meter still matches the chart."""
+    recorder = FakeRecorder()
+    _patch_runtime(monkeypatch, recorder, FakeIssueRegistry())
+    now = [datetime(2026, 10, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(coordinator_module.dt_util, "utcnow", lambda: now[0])
+
+    sub1 = ConfigSubentry(
+        subentry_id="sub1",
+        subentry_type=SUBENTRY_TYPE_ELECTRIC_METER,
+        title="Meter 11111",
+        unique_id="old_id",
+        data={"internal_id": "old_id", "meter_number": "11111", "rate_code": "(RS)", "slot": 1},
+    )
+    entry = FakeEntry(
+        data={
+            CONF_COOKIE: "MM_SID=1",
+            CONF_ELECTRIC_METER_SLOTS: {"old_id": 1},
+            CONF_ELECTRIC_METER_NEXT_SLOT: 2,
+        },
+        subentries={"sub1": sub1},
+    )
+    client = PsegClient(cookie="MM_SID=1", user_configured_rate=0.2)
+    client.discover_services = MagicMock(
+        return_value=_electric_service([_disc_meter("old_id", "11111")])
+    )
+    client.fetch_energy_data = MagicMock(
+        side_effect=lambda _d: client._parse_chart_data(_two_meter_chart_payload())
+    )
+    coord = PsegDataUpdateCoordinator(
+        _wire_hass(entry), client, dict(entry.data), config_entry=entry
+    )
+    asyncio.run(coord._async_update_data())
+    assert coord.subentry_match_status == {"sub1": True}
+
+    client.discover_services.return_value = _electric_service(
+        [
+            {**_disc_meter("old_id", "11111", active=False), "end_date": "10/20/2026"},
+            _disc_meter("new_id", "22222", start_date="10/20/2026"),
+        ]
+    )
+    now[0] += timedelta(hours=23)
+    asyncio.run(coord._async_update_data())
+    assert client.discover_services.call_count == 1
+    assert sub1.data["internal_id"] == "old_id"
+
+    now[0] += timedelta(hours=1)
+    asyncio.run(coord._async_update_data())
+    assert client.discover_services.call_count == 2
+    assert sub1.data["internal_id"] == "new_id"
+    assert entry.data[CONF_ELECTRIC_METER_SLOTS] == {"new_id": 1}
+
+
 # ---------------------------------------------------------------------------
 # 8. Entities and devices
 # ---------------------------------------------------------------------------
@@ -1538,7 +1591,7 @@ def test_sensors_and_devices_migrated_and_unmigrated():
     assert m1_entities[0].native_value == 10.0
     assert m1_entities[0]._attr_device_info.values["identifiers"] == {(DOMAIN, "e1_meter_1")}
     assert "via_device" not in m1_entities[0]._attr_device_info.values
-    assert m1_entities[0]._attr_device_info.values["name"] == "PSE&G Electric Meter"
+    assert m1_entities[0]._attr_device_info.values["name"] == "MyMeter"
     assert m1_entities[0]._attr_device_info.values["serial_number"] == "11111"
 
     # Call 3: meter 2 (slot 2, config_subentry_id="sub2")
@@ -1550,7 +1603,7 @@ def test_sensors_and_devices_migrated_and_unmigrated():
     assert m2_entities[0].native_value == 20.0
     assert m2_entities[0]._attr_device_info.values["identifiers"] == {(DOMAIN, "e1_meter_2")}
     assert "via_device" not in m2_entities[0]._attr_device_info.values
-    assert m2_entities[0]._attr_device_info.values["name"] == "PSE&G Electric Meter 2"
+    assert m2_entities[0]._attr_device_info.values["name"] == "MyMeter 2"
     assert m2_entities[0]._attr_device_info.values["serial_number"] == "22222"
 
     # Migrated sensor never falls back to top-level automatic pick when meter missing

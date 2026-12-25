@@ -161,7 +161,6 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self.discovered_services: list[dict[str, Any]] = []
         self._discovery_attempted = False
         self._last_discovery_attempt: datetime | None = None
-        self._unmatched_subentry_ids: set[str] = set()
         self.subentry_match_status: dict[str, bool] = {}
         self._tracked_subentry_issue_ids: set[str] = set()
         self._in_update: bool = False
@@ -588,16 +587,13 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             return self.discovered_electric_meters
 
     async def _async_discover_if_needed(self) -> None:
-        """Discover services once per start, or at most once per 24 h if migration is pending or a meter is unmatched.
+        """Discover services at the first update and then once every 24 h.
 
-        The caller holds the portal lock.
+        A replaced meter stays in the 14-day chart for up to two weeks, so only the
+        portal's meter list shows the swap in time. The caller holds the portal lock.
         """
         now = dt_util.utcnow()
         if self._discovery_attempted:
-            migration_pending = self.config_entry is not None and not self.is_migrated
-            has_unmatched = bool(getattr(self, "_unmatched_subentry_ids", set()))
-            if not (migration_pending or has_unmatched):
-                return
             last_attempt = getattr(self, "_last_discovery_attempt", None)
             if last_attempt is not None and (now - last_attempt) < timedelta(hours=24):
                 return
@@ -886,7 +882,6 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             else {}
         )
         meters_data: dict[str, dict[str, Any]] = {}
-        self._unmatched_subentry_ids = set()
         self.subentry_match_status = {}
         entry_id = self.config_entry.entry_id if self.config_entry else ""
         entry_title = self.config_entry.title if self.config_entry else ""
@@ -915,7 +910,6 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     slot, append_readings(earlier.get(internal_id, {}), meter_payload)
                 )
             else:
-                self._unmatched_subentry_ids.add(sub.subentry_id)
                 self.subentry_match_status[sub.subentry_id] = False
                 if internal_id in earlier:
                     await self._async_record_meter(slot, earlier[internal_id])
