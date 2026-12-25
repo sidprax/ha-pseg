@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
@@ -587,6 +588,7 @@ def import_all_gas_statistics(
     portal_url=None,
     read_calls=None,
     fail_reads=None,
+    supports_therms=True,
     **kwargs,
 ):
     """Run gas import with a configured gas rate and collect all written series."""
@@ -621,7 +623,13 @@ def import_all_gas_statistics(
     def capture(hass, meta, stats):
         imported[meta["statistic_id"]] = (dict(meta), list(stats))
 
+    units = {"KILO_WATT_HOUR": "kWh"}
+    if supports_therms:
+        units["THERM"] = "thm"
+
     with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
+        coordinator_module, "UnitOfEnergy", SimpleNamespace(**units)
+    ), patch.object(
         coordinator_module, "get_instance", return_value=recorder
     ), patch.object(
         coordinator_module, "get_last_statistics", side_effect=fake_last_stats
@@ -1420,7 +1428,7 @@ def test_backfill_history_passes_recompute_gas_cost_to_gas_import():
     asyncio.run(run())
 
 
-def test_gas_energy_metadata_conversion_and_identical_consumption():
+def test_gas_energy_metadata_and_identical_consumption():
     records = [
         {"start": date(2026, 7, 14), "end": date(2026, 8, 11), "ccf": 2.087},
         {"start": date(2026, 8, 12), "end": date(2026, 9, 10), "ccf": 10.0},
@@ -1440,14 +1448,31 @@ def test_gas_energy_metadata_conversion_and_identical_consumption():
         "name": "PSE&G Gas Energy",
         "source": "pseg",
         "statistic_id": "pseg:gas_energy",
-        "unit_of_measurement": "kWh",
+        "unit_of_measurement": "thm",
     }
     assert [row["start"] for row in energy_rows] == [
         datetime(2026, 8, 11, 4, tzinfo=UTC),
         datetime(2026, 9, 10, 4, tzinfo=UTC),
     ]
-    assert [row["state"] for row in energy_rows] == [61.1639, 293.071]
-    assert [row["sum"] for row in energy_rows] == [61.1639, 354.2349]
+    assert [row["state"] for row in energy_rows] == [2.087, 10.0]
+    assert [row["sum"] for row in energy_rows] == [2.087, 12.087]
+
+
+def test_gas_energy_falls_back_to_kwh_without_therm_support():
+    records = [
+        {"start": date(2026, 7, 14), "end": date(2026, 8, 11), "ccf": 2.087},
+        {"start": date(2026, 8, 12), "end": date(2026, 9, 10), "ccf": 10.0},
+    ]
+    _, imported = import_all_gas_statistics(
+        records, {}, portal_url=PORTAL_URL_NJ, supports_therms=False
+    )
+
+    assert KWH_PER_THERM == pytest.approx(29.300111, abs=1e-6)
+    energy_meta, energy_rows = imported["pseg:gas_energy"]
+    assert energy_meta["unit_of_measurement"] == "kWh"
+    assert energy_meta["unit_class"] == "energy"
+    assert [row["state"] for row in energy_rows] == [61.1493, 293.0011]
+    assert [row["sum"] for row in energy_rows] == [61.1493, 354.1504]
 
 
 def test_gas_energy_first_run_seeds_history_and_prefers_fetched_values():
@@ -1478,7 +1503,7 @@ def test_gas_energy_first_run_seeds_history_and_prefers_fetched_values():
         datetime(2026, 12, 1, 5, tzinfo=UTC),
         datetime(2027, 1, 1, 5, tzinfo=UTC),
     ]
-    expected_states = [round(v * KWH_PER_THERM, 4) for v in (5.0, 8.0, 10.0, 20.0)]
+    expected_states = [5.0, 8.0, 10.0, 20.0]
     assert [row["state"] for row in energy_rows] == expected_states
     running = 0.0
     expected_sums = []
@@ -1498,8 +1523,8 @@ def test_gas_energy_later_run_imports_only_fetched_and_continues_sum():
             {"start": datetime(2026, 10, 1, 4, tzinfo=UTC), "state": 50.0},
         ],
         "pseg:gas_energy": [
-            {"start": datetime(2026, 11, 1, 4, tzinfo=UTC), "sum": 300.0},
-            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "sum": 593.071},
+            {"start": datetime(2026, 11, 1, 4, tzinfo=UTC), "sum": 50.0},
+            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "sum": 60.0},
         ],
     }
     read_calls = []
@@ -1515,8 +1540,8 @@ def test_gas_energy_later_run_imports_only_fetched_and_continues_sum():
         datetime(2027, 1, 1, 5, tzinfo=UTC),
     ]
     assert len(starts) == len(set(starts))
-    assert [row["state"] for row in energy_rows] == [293.071, 586.142]
-    assert [row["sum"] for row in energy_rows] == [593.071, 1179.213]
+    assert [row["state"] for row in energy_rows] == [10.0, 20.0]
+    assert [row["sum"] for row in energy_rows] == [60.0, 80.0]
 
 
 @pytest.mark.parametrize("portal_url", [PORTAL_URL_LI, "https://mysmartenergy.example.com"])
@@ -1537,7 +1562,7 @@ def test_gas_energy_written_for_legacy_entry_without_stored_portal():
     _, imported = import_all_gas_statistics(records, {}, client=client)
 
     assert client.base_url == PORTAL_URL_NJ
-    assert imported["pseg:gas_energy"][1][0]["state"] == 61.1639
+    assert imported["pseg:gas_energy"][1][0]["state"] == 2.087
 
 
 def test_gas_energy_written_without_gas_rate_and_when_cost_read_fails(caplog):
@@ -1640,5 +1665,5 @@ def test_gas_energy_skips_unreadable_and_non_finite_stored_consumption_rows():
         datetime(2026, 10, 1, 4, tzinfo=UTC),
         datetime(2026, 12, 1, 5, tzinfo=UTC),
     ]
-    assert [row["state"] for row in energy_rows] == [146.5355, 293.071]
-    assert [row["sum"] for row in energy_rows] == [146.5355, 439.6065]
+    assert [row["state"] for row in energy_rows] == [5.0, 10.0]
+    assert [row["sum"] for row in energy_rows] == [5.0, 15.0]

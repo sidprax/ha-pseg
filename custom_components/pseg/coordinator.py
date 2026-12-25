@@ -15,6 +15,7 @@ import aiohttp
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
+from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
@@ -75,6 +76,17 @@ from .util import get_valid_auth_server_url, is_valid_auth_server_url, sanitize_
 _LOGGER = logging.getLogger(__name__)
 
 GAS_COST_EXACT_TOLERANCE = 0.005
+
+
+def gas_energy_unit() -> tuple[str, float]:
+    """Return the gas energy unit and its factor per therm.
+
+    Home Assistant supports therms from 2026.10; older versions get kWh.
+    """
+    therm = getattr(UnitOfEnergy, "THERM", None)
+    if therm is not None:
+        return therm, 1.0
+    return UnitOfEnergy.KILO_WATT_HOUR, KWH_PER_THERM
 
 
 def electric_meter_ambiguous_issue_id(entry_id: str, subentry_id: str) -> str:
@@ -1373,11 +1385,16 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self,
         points: list[tuple[datetime, float]],
     ) -> None:
-        """Import gas energy in kWh for portals whose reported CCF values are therms."""
+        """Import gas energy for portals whose reported CCF values are therms.
+
+        Stored in therms where Home Assistant supports them, otherwise in kWh.
+        The history is seeded from pseg:gas_consumption on the first run.
+        """
         if self.client.base_url not in GAS_THERM_PORTALS or not points:
             return
 
         energy_id = f"{DOMAIN}:gas_energy"
+        unit, factor = gas_energy_unit()
         try:
             stored_energy_stats = await get_instance(self.hass).async_add_executor_job(
                 get_last_statistics,
@@ -1443,7 +1460,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             source_points = sorted(points, key=lambda item: item[0])
 
         energy_points = [
-            (start, round(ccf * KWH_PER_THERM, 4))
+            (start, round(ccf * factor, 4))
             for start, ccf in source_points
         ]
         energy_meta: StatisticMetaData = {
@@ -1454,7 +1471,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             "name": "PSE&G Gas Energy",
             "source": DOMAIN,
             "statistic_id": energy_id,
-            "unit_of_measurement": "kWh",
+            "unit_of_measurement": unit,
         }
         try:
             await self._async_import_gas_series(energy_id, energy_meta, energy_points)
