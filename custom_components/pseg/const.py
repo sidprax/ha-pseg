@@ -52,7 +52,8 @@ SERVICE_TYPE_GAS = 4
 PORTAL_SERVICE_TYPES = {
     PORTAL_URL_NJ: SERVICE_TYPE_ELECTRIC,
 }
-# US therm (1.054804e8 J), the same definition Home Assistant uses for "thm".
+# Only for the kWh fallback: Home Assistant has no therm unit before 2026.10.
+# US therm (1.054804e8 J), the same definition as Home Assistant's "thm".
 KWH_PER_THERM = 1.054804e8 / 3.6e6
 # Portals whose gas "CCF" values are confirmed to be therms. Explicit allowlist:
 # Other portals get no gas energy statistic because their CCF may be true volume.
