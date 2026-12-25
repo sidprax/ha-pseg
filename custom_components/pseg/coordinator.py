@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta
 import logging
 import math
 import random
+from types import MappingProxyType
 from typing import Any, Dict, Optional
 
 import aiohttp
 
 from homeassistant.components import persistent_notification
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
@@ -34,6 +36,8 @@ from .const import (
     CONF_AUTH_SERVER_URL,
     CONF_AUTH_TYPE,
     CONF_COOKIE,
+    CONF_ELECTRIC_METER_NEXT_SLOT,
+    CONF_ELECTRIC_METER_SLOTS,
     CONF_ELECTRIC_RATE,
     CONF_GAS_MONTHLY_CHARGE,
     CONF_GAS_RATE,
@@ -49,14 +53,46 @@ from .const import (
     KEEPALIVE_MIN_SECONDS,
     KWH_PER_THERM,
     SERVICE_TYPE_GAS,
+    SUBENTRY_TYPE_ELECTRIC_METER,
 )
 from .gas import calculate_gas_cost
+from .meters import (
+    RECORDED_SERIES,
+    append_readings,
+    electric_statistic_ids,
+    extract_electric_meters,
+    filter_electric_series_names,
+    is_ambiguous_meter_match,
+    match_meter_series,
+    meter_title,
+    move_meter_slot,
+    portal_date,
+    ran_alongside,
+)
 from .pseg_client import PORTAL_TIMEZONE, PsegAuthError, PsegClient, PsegConnectionError
 from .util import get_valid_auth_server_url, is_valid_auth_server_url, sanitize_url_for_logging
 
 _LOGGER = logging.getLogger(__name__)
 
 GAS_COST_EXACT_TOLERANCE = 0.005
+
+
+def electric_meter_ambiguous_issue_id(entry_id: str, subentry_id: str) -> str:
+    """Return the repair issue ID for an ambiguous electric meter match."""
+    return f"electric_meter_ambiguous_{entry_id}_{subentry_id}"
+
+
+def electric_meter_replaced_issue_id(entry_id: str, subentry_id: str) -> str:
+    """Return the repair issue ID for an inactive or replaced electric meter."""
+    return f"electric_meter_replaced_{entry_id}_{subentry_id}"
+
+
+def async_delete_electric_meter_issues(
+    hass: HomeAssistant, entry_id: str, subentry_id: str
+) -> None:
+    """Delete all electric meter repair issues for a subentry."""
+    ir.async_delete_issue(hass, DOMAIN, electric_meter_ambiguous_issue_id(entry_id, subentry_id))
+    ir.async_delete_issue(hass, DOMAIN, electric_meter_replaced_issue_id(entry_id, subentry_id))
 
 
 class ReauthStatus:
@@ -124,6 +160,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self._portal_lock = asyncio.Lock()
         self.discovered_services: list[dict[str, Any]] = []
         self._discovery_attempted = False
+        self._last_discovery_attempt: datetime | None = None
+        self.subentry_match_status: dict[str, bool] = {}
+        self._tracked_subentry_issue_ids: set[str] = set()
+        self._in_update: bool = False
+        self._reload_after_update: bool = False
         self._gas_data: list[dict[str, Any]] | None = None
         self._last_gas_attempt: datetime | None = None
 
@@ -187,6 +228,58 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     def electric_rate(self) -> float:
         """Return effective rate for backwards compatibility."""
         return self.effective_rate
+
+    @property
+    def in_update(self) -> bool:
+        """Return whether an update cycle is currently running."""
+        return getattr(self, "_in_update", False)
+
+    def request_reload_after_update(self) -> None:
+        """Schedule a config entry reload once the active update cycle completes."""
+        self._reload_after_update = True
+
+    @property
+    def is_migrated(self) -> bool:
+        """Return whether this entry has been migrated to electric meter subentries."""
+        entry = getattr(self, "config_entry", None)
+        if entry is None:
+            return False
+        data = getattr(entry, "data", None)
+        return isinstance(data, Mapping) and CONF_ELECTRIC_METER_SLOTS in data
+
+    @property
+    def electric_subentries(self) -> list[ConfigSubentry]:
+        """Return electric_meter subentries sorted by slot."""
+        entry = getattr(self, "config_entry", None)
+        if entry is None:
+            return []
+        raw = getattr(entry, "subentries", None)
+        if not isinstance(raw, Mapping):
+            return []
+        subs = [
+            sub
+            for sub in raw.values()
+            if getattr(sub, "subentry_type", None) == SUBENTRY_TYPE_ELECTRIC_METER
+        ]
+        return sorted(subs, key=lambda sub: int(sub.data.get("slot", 0)))
+
+    @property
+    def discovered_electric_meters(self) -> list[dict[str, Any]]:
+        """Return all discovered electric meters (active and inactive)."""
+        return extract_electric_meters(getattr(self, "discovered_services", None) or [])
+
+    def async_clear_electric_meter_issues(self) -> None:
+        """Delete all electric meter repair issues owned by this entry."""
+        entry = getattr(self, "config_entry", None)
+        if entry is None:
+            return
+        subentry_ids = set(getattr(self, "_tracked_subentry_issue_ids", set()))
+        for sub in self.electric_subentries:
+            subentry_ids.add(sub.subentry_id)
+        for subentry_id in subentry_ids:
+            async_delete_electric_meter_issues(self.hass, entry.entry_id, subentry_id)
+        if hasattr(self, "_tracked_subentry_issue_ids"):
+            self._tracked_subentry_issue_ids.clear()
 
     @property
     def has_gas_service(self) -> bool:
@@ -459,58 +552,447 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
     async def _async_update_data(self) -> Dict[str, Any]:
         """Fetch data from PSE&G."""
+        self._in_update = True
+        self._reload_after_update = False
+        try:
+            async with self._portal_lock:
+                await self._async_discover_if_needed()
+                return await self._async_fetch_and_record()
+        finally:
+            self._in_update = False
+            if self._reload_after_update and self.config_entry is not None:
+                self._reload_after_update = False
+                self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+
+    @property
+    def portal_busy(self) -> bool:
+        """Return whether a fetch or backfill is using the portal session."""
+        return self._portal_lock.locked()
+
+    async def async_refresh_discovery(self) -> list[dict[str, Any]]:
+        """Run service discovery under the portal lock and return discovered electric meters."""
         async with self._portal_lock:
-            await self._async_discover_if_needed()
-            return await self._async_fetch_and_record()
+            try:
+                services = await self.hass.async_add_executor_job(
+                    self.client.discover_services
+                )
+            except (PsegAuthError, PsegConnectionError) as err:
+                _LOGGER.warning("Service discovery failed: %s", err)
+                return self.discovered_electric_meters
+            self._discovery_attempted = True
+            self._last_discovery_attempt = dt_util.utcnow()
+            if isinstance(services, list) and services:
+                self.discovered_services = services
+            self._store_renewed_cookie()
+            return self.discovered_electric_meters
 
     async def _async_discover_if_needed(self) -> None:
-        """Discover services once; failures are logged and retried later.
+        """Discover services at the first update and then once every 24 h.
 
-        The caller holds the portal lock.
+        A replaced meter stays in the 14-day chart for up to two weeks, so only the
+        portal's meter list shows the swap in time. The caller holds the portal lock.
         """
+        now = dt_util.utcnow()
         if self._discovery_attempted:
-            return
+            last_attempt = getattr(self, "_last_discovery_attempt", None)
+            if last_attempt is not None and (now - last_attempt) < timedelta(hours=24):
+                return
+
+        previous_attempt = getattr(self, "_last_discovery_attempt", None)
+        self._last_discovery_attempt = now
         try:
-            self.discovered_services = await self.hass.async_add_executor_job(
+            services = await self.hass.async_add_executor_job(
                 self.client.discover_services
             )
-            self._discovery_attempted = True
         except (PsegAuthError, PsegConnectionError) as err:
+            if isinstance(err, PsegAuthError):
+                self._last_discovery_attempt = previous_attempt
             _LOGGER.warning("Service discovery failed: %s", err)
+            return
 
-    async def _async_fetch_and_record(self) -> Dict[str, Any]:
-        """Fetch the latest data and record statistics; the caller holds the portal lock."""
-        try:
-            data = await self.hass.async_add_executor_job(
-                self.client.fetch_energy_data, 14
+        self._discovery_attempted = True
+        if services:
+            self.discovered_services = services
+
+    def _match_subentry_series(self, series_names: list[str]) -> dict[str, str | None]:
+        """Match the configured meters to chart series, also if discovery failed."""
+        if discovered := self.discovered_electric_meters:
+            return match_meter_series(discovered, series_names)
+        return match_meter_series(
+            [sub.data for sub in self.electric_subentries], series_names, all_known=False
+        )
+
+    def _try_migrate_entry(self, data: dict[str, Any]) -> bool:
+        """Migrate an existing entry to a slot-1 electric_meter subentry when uniquely identified."""
+        if self.config_entry is None or self.is_migrated:
+            return False
+        discovered_electric = self.discovered_electric_meters
+        if not discovered_electric:
+            return False
+
+        meter_series_data = data.get("meter_series_data")
+        if not isinstance(meter_series_data, Mapping) or not meter_series_data:
+            return False
+
+        selected_name = data.get("meter")
+        if not isinstance(selected_name, str) or selected_name not in meter_series_data:
+            return False
+
+        electric_series_names = filter_electric_series_names(meter_series_data.keys())
+        if selected_name not in electric_series_names:
+            return False
+
+        matches = match_meter_series(discovered_electric, electric_series_names)
+        matched_meters = [
+            meter
+            for meter in discovered_electric
+            if matches.get(meter["internal_id"]) == selected_name
+        ]
+        if len(matched_meters) != 1:
+            _LOGGER.debug(
+                "Could not uniquely identify electric meter for automatic migration (matches=%d)",
+                len(matched_meters),
             )
+            return False
+
+        meter = matched_meters[0]
+        internal_id = meter["internal_id"]
+        slots = {internal_id: 1}
+        next_slot = 2
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            data={
+                **self.config_entry.data,
+                CONF_ELECTRIC_METER_SLOTS: slots,
+                CONF_ELECTRIC_METER_NEXT_SLOT: next_slot,
+            },
+        )
+        self.entry_data[CONF_ELECTRIC_METER_SLOTS] = slots
+        self.entry_data[CONF_ELECTRIC_METER_NEXT_SLOT] = next_slot
+
+        subentry = ConfigSubentry(
+            data=MappingProxyType({
+                "internal_id": internal_id,
+                "meter_number": meter["meter_number"],
+                "rate_code": meter.get("rate_code"),
+                "slot": 1,
+            }),
+            subentry_type=SUBENTRY_TYPE_ELECTRIC_METER,
+            title=meter_title(meter, discovered_electric),
+            unique_id=internal_id,
+        )
+        self.hass.config_entries.async_add_subentry(self.config_entry, subentry)
+        _LOGGER.info("Migrated PSE&G account to electric meter subentry (slot 1)")
+        return True
+
+    def _check_meter_replacements(
+        self, data: Mapping[str, Any]
+    ) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        """Handle inactive or missing electric meters using the latest discovery list.
+
+        Return the old meter's readings by the new meter's internal_id after a switch.
+        """
+        if self.config_entry is None or not self.is_migrated:
+            return {}
+        discovered_electric = self.discovered_electric_meters
+        if not discovered_electric:
+            # An empty or failed discovery must never count as "gone".
+            return {}
+
+        subentries = self.electric_subentries
+        if not subentries:
+            return {}
+
+        discovered_by_id = {m["internal_id"]: m for m in discovered_electric}
+        affected: list[ConfigSubentry] = []
+        for sub in subentries:
+            mid = sub.data["internal_id"]
+            disc = discovered_by_id.get(mid)
+            if disc is None or not disc.get("active", True):
+                affected.append(sub)
+            else:
+                ir.async_delete_issue(
+                    self.hass,
+                    DOMAIN,
+                    electric_meter_replaced_issue_id(self.config_entry.entry_id, sub.subentry_id),
+                )
+
+        if not affected:
+            return {}
+
+        active_meters = [m for m in discovered_electric if m.get("active", True)]
+        used_ids = {sub.data["internal_id"] for sub in subentries}
+
+        if (
+            len(affected) == 1
+            and len(active_meters) == 1
+            and active_meters[0]["internal_id"] not in used_ids
+            # A meter that was in use next to the old one must not continue its history.
+            and not ran_alongside(
+                discovered_by_id.get(affected[0].data["internal_id"]), active_meters[0]
+            )
+        ):
+            sub = affected[0]
+            new_meter = active_meters[0]
+            old_id = sub.data["internal_id"]
+            new_id = new_meter["internal_id"]
+            slot = int(sub.data["slot"])
+            earlier = self._replaced_meter_readings(sub, discovered_by_id.get(old_id), data)
+            slots, next_slot = move_meter_slot(
+                self.config_entry.data, old_id, new_id, slot
+            )
+            self.hass.config_entries.async_update_entry(
+                self.config_entry,
+                data={
+                    **self.config_entry.data,
+                    CONF_ELECTRIC_METER_SLOTS: slots,
+                    CONF_ELECTRIC_METER_NEXT_SLOT: next_slot,
+                },
+            )
+            self.entry_data[CONF_ELECTRIC_METER_SLOTS] = slots
+            self.entry_data[CONF_ELECTRIC_METER_NEXT_SLOT] = next_slot
+            self.hass.config_entries.async_update_subentry(
+                self.config_entry,
+                sub,
+                data={
+                    "internal_id": new_id,
+                    "meter_number": new_meter["meter_number"],
+                    "rate_code": new_meter.get("rate_code"),
+                    "slot": slot,
+                },
+                title=meter_title(new_meter, discovered_electric),
+                unique_id=new_id,
+            )
+            async_delete_electric_meter_issues(
+                self.hass, self.config_entry.entry_id, sub.subentry_id
+            )
+            _LOGGER.info(
+                "Automatically switched electric meter subentry (slot %s) to replacement meter",
+                slot,
+            )
+            return {new_id: earlier}
+
+        for sub in affected:
+            self._tracked_subentry_issue_ids.add(sub.subentry_id)
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                electric_meter_replaced_issue_id(self.config_entry.entry_id, sub.subentry_id),
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="electric_meter_replaced",
+                translation_placeholders={
+                    "meter_title": sub.title,
+                    "entry_title": self.config_entry.title,
+                },
+            )
+        return {}
+
+    async def _async_record_meter(self, slot: int, meter_payload: Mapping[str, Any]) -> None:
+        """Record one meter's fetched readings into the statistics of its slot."""
+        stat_ids = electric_statistic_ids(slot)
+        records = meter_payload.get("hourly_records") or meter_payload.get("history_14d")
+        if records:
+            try:
+                await self.async_record_statistics(
+                    records,
+                    is_backfill=False,
+                    consumption_id=stat_ids.consumption_id,
+                    cost_id=stat_ids.cost_id,
+                    consumption_name=stat_ids.consumption_name,
+                    cost_name=stat_ids.cost_name,
+                )
+            except Exception as stat_err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not record statistics into LTS for slot %s: %s",
+                    slot,
+                    stat_err,
+                )
+        return_records = meter_payload.get("return_hourly_records")
+        if return_records:
+            try:
+                await self.async_record_return_statistics(
+                    return_records,
+                    is_backfill=False,
+                    return_id=stat_ids.return_id,
+                    comp_id=stat_ids.comp_id,
+                    return_name=stat_ids.return_name,
+                    comp_name=stat_ids.comp_name,
+                    consumption_id=stat_ids.consumption_id,
+                    cost_id=stat_ids.cost_id,
+                )
+            except Exception as stat_err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not record return statistics into LTS for slot %s: %s",
+                    slot,
+                    stat_err,
+                )
+
+    def _replaced_meter_readings(
+        self, sub: ConfigSubentry, old_meter: Mapping[str, Any] | None, data: Mapping[str, Any]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return what the chart still has from a meter whose slot moves on.
+
+        Readings after the old meter's last day are left out, because the new meter's
+        readings belong there.
+        """
+        meter_series_data = data.get("meter_series_data") or {}
+        meters: list[Mapping[str, Any]] = self.discovered_electric_meters
+        if old_meter is None:
+            old_meter = sub.data
+            meters = [*meters, old_meter]
+        series_name = match_meter_series(
+            meters, filter_electric_series_names(meter_series_data)
+        ).get(sub.data["internal_id"])
+        if not series_name:
+            return {}
+        end = portal_date(old_meter.get("end_date"))
+        return {
+            key: [
+                r
+                for r in meter_series_data[series_name].get(key) or []
+                if end is None or r["date"] <= end.isoformat()
+            ]
+            for key in RECORDED_SERIES
+        }
+
+    async def _async_record_migrated_meters(
+        self,
+        data: dict[str, Any],
+        earlier: Mapping[str, Mapping[str, list[dict[str, Any]]]],
+    ) -> None:
+        """Match and record statistics for all electric_meter subentries without falling back.
+
+        earlier has a replaced meter's readings by the new meter's internal_id. Both are
+        written at once, because a second write could still read the old last sum.
+        """
+        subentries = self.electric_subentries
+        meter_series_data = data.get("meter_series_data")
+        if not isinstance(meter_series_data, Mapping):
+            meter_series_data = {}
+
+        electric_series_names = filter_electric_series_names(meter_series_data.keys())
+        matches = self._match_subentry_series(electric_series_names)
+
+        prev_meters = (
+            self._last_valid_data.get("meters", {})
+            if isinstance(self._last_valid_data, Mapping)
+            and isinstance(self._last_valid_data.get("meters"), Mapping)
+            else {}
+        )
+        meters_data: dict[str, dict[str, Any]] = {}
+        self.subentry_match_status = {}
+        entry_id = self.config_entry.entry_id if self.config_entry else ""
+        entry_title = self.config_entry.title if self.config_entry else ""
+
+        for sub in subentries:
+            internal_id = sub.data["internal_id"]
+            slot = int(sub.data["slot"])
+            meter_number = sub.data["meter_number"]
+            series_name = matches.get(internal_id)
+
+            if series_name and series_name in meter_series_data:
+                self.subentry_match_status[sub.subentry_id] = True
+                if entry_id:
+                    ir.async_delete_issue(
+                        self.hass,
+                        DOMAIN,
+                        electric_meter_ambiguous_issue_id(entry_id, sub.subentry_id),
+                    )
+                meter_payload = dict(meter_series_data[series_name])
+                meter_payload["last_updated"] = data.get("last_updated")
+                meter_payload["temperature_range"] = data.get("temperature_range")
+                meter_payload["next_update"] = data.get("next_update")
+                meters_data[internal_id] = meter_payload
+
+                await self._async_record_meter(
+                    slot, append_readings(earlier.get(internal_id, {}), meter_payload)
+                )
+            else:
+                self.subentry_match_status[sub.subentry_id] = False
+                if internal_id in earlier:
+                    await self._async_record_meter(slot, earlier[internal_id])
+                if internal_id in prev_meters and isinstance(prev_meters[internal_id], Mapping):
+                    kept = dict(prev_meters[internal_id])
+                    if "next_update" in data:
+                        kept["next_update"] = data["next_update"]
+                    meters_data[internal_id] = kept
+
+                # Without the portal's meter list a missing match says nothing.
+                if self.discovered_electric_meters and is_ambiguous_meter_match(
+                    meter_number, matches, electric_series_names
+                ):
+                    if entry_id:
+                        self._tracked_subentry_issue_ids.add(sub.subentry_id)
+                        ir.async_create_issue(
+                            self.hass,
+                            DOMAIN,
+                            electric_meter_ambiguous_issue_id(entry_id, sub.subentry_id),
+                            is_fixable=False,
+                            is_persistent=False,
+                            severity=ir.IssueSeverity.WARNING,
+                            translation_key="electric_meter_ambiguous",
+                            translation_placeholders={
+                                "meter_title": sub.title,
+                                "entry_title": entry_title,
+                            },
+                        )
+                else:
+                    _LOGGER.debug(
+                        "No chart readings for electric meter subentry (slot %s)",
+                        slot,
+                    )
+
+        data["meters"] = meters_data
+
+    async def _async_process_fetched_data(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Process fetched electric data, run migration/replacement, record LTS, and fetch gas."""
+        self.next_update_time = dt_util.utcnow() + self.update_interval
+        data["next_update"] = self.next_update_time.isoformat()
+
+        was_migrated = self.is_migrated
+        if not was_migrated:
+            self._try_migrate_entry(data)
+
+        if self.is_migrated:
+            earlier = self._check_meter_replacements(data) if was_migrated else {}
+            await self._async_record_migrated_meters(data, earlier)
+        else:
             records = data.get("hourly_records") or data.get("history_14d")
             if records:
                 try:
                     await self.async_record_statistics(records, is_backfill=False)
-                except Exception as stat_err:
+                except Exception as stat_err:  # noqa: BLE001
                     _LOGGER.warning("Could not record statistics into LTS: %s", stat_err)
             return_records = data.get("return_hourly_records")
             if return_records:
                 try:
                     await self.async_record_return_statistics(return_records, is_backfill=False)
-                except Exception as stat_err:
+                except Exception as stat_err:  # noqa: BLE001
                     _LOGGER.warning("Could not record return statistics into LTS: %s", stat_err)
-            await self._async_fetch_gas_if_due(data)
-            self.next_update_time = dt_util.utcnow() + self.update_interval
-            data["next_update"] = self.next_update_time.isoformat()
-            self._last_valid_data = data
-            self.last_successful_update = dt_util.utcnow().isoformat()
-            self.effective_rate = data.get("effective_rate", self.effective_rate)
-            self.rate_source = data.get("rate_source", self.rate_source)
-            self.rate_7d_avg = data.get("rate_7d_avg")
-            self.days_used_for_rate = data.get("days_used_for_rate", 0)
-            self.auth_required = False
-            self.status = "connected"
-            self._reauth_failure_count = 0
-            self._dismiss_auth_issues()
-            self._store_renewed_cookie()
-            return data
+
+        await self._async_fetch_gas_if_due(data)
+        self._last_valid_data = data
+        self.last_successful_update = dt_util.utcnow().isoformat()
+        self.effective_rate = data.get("effective_rate", self.effective_rate)
+        self.rate_source = data.get("rate_source", self.rate_source)
+        self.rate_7d_avg = data.get("rate_7d_avg")
+        self.days_used_for_rate = data.get("days_used_for_rate", 0)
+        self.auth_required = False
+        self.status = "connected"
+        self._reauth_failure_count = 0
+        self._dismiss_auth_issues()
+        self._store_renewed_cookie()
+        return data
+
+    async def _async_fetch_and_record(self) -> dict[str, Any]:
+        """Fetch the latest data and record statistics; the caller holds the portal lock."""
+        try:
+            data = await self.hass.async_add_executor_job(
+                self.client.fetch_energy_data, 14
+            )
+            return await self._async_process_fetched_data(data)
         except PsegConnectionError as err:
             self.status = "error"
             _LOGGER.warning("Connection error communicating with PSE&G portal: %s", err)
@@ -524,35 +1006,10 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 data = await self.hass.async_add_executor_job(
                     self.client.fetch_energy_data, 14
                 )
-                records = data.get("hourly_records") or data.get("history_14d")
-                if records:
-                    try:
-                        await self.async_record_statistics(records, is_backfill=False)
-                    except Exception as stat_err:
-                        _LOGGER.warning("Could not record statistics into LTS: %s", stat_err)
-                return_records = data.get("return_hourly_records")
-                if return_records:
-                    try:
-                        await self.async_record_return_statistics(return_records, is_backfill=False)
-                    except Exception as stat_err:
-                        _LOGGER.warning("Could not record return statistics into LTS: %s", stat_err)
                 # Discovery before the fetch fails the same way when the session has
                 # expired, so retry it now that re-authentication succeeded.
                 await self._async_discover_if_needed()
-                await self._async_fetch_gas_if_due(data)
-                self.next_update_time = dt_util.utcnow() + self.update_interval
-                data["next_update"] = self.next_update_time.isoformat()
-                self._last_valid_data = data
-                self.last_successful_update = dt_util.utcnow().isoformat()
-                self.effective_rate = data.get("effective_rate", self.effective_rate)
-                self.rate_source = data.get("rate_source", self.rate_source)
-                self.rate_7d_avg = data.get("rate_7d_avg")
-                self.days_used_for_rate = data.get("days_used_for_rate", 0)
-                self.auth_required = False
-                self.status = "connected"
-                self._reauth_failure_count = 0
-                self._dismiss_auth_issues()
-                return data
+                return await self._async_process_fetched_data(data)
 
             if reauth_result == "skipped_cooldown":
                 _LOGGER.info("PSE&G re-authentication cooldown active; pausing automated retry")
@@ -624,10 +1081,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self,
         sorted_records: list[dict[str, Any]],
         tz: Any,
+        *,
+        consumption_id: str = f"{DOMAIN}:electricity_consumption",
+        cost_id: str = f"{DOMAIN}:electricity_cost",
     ) -> None:
         """Align backfilled return compensation with each day's existing consumption rate."""
-        consumption_id = f"{DOMAIN}:electricity_consumption"
-        cost_id = f"{DOMAIN}:electricity_cost"
         query_start = datetime.min.replace(tzinfo=dt_util.UTC)
         try:
             existing = await get_instance(self.hass).async_add_executor_job(
@@ -718,6 +1176,13 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self,
         records: list[dict[str, Any]],
         is_backfill: bool = False,
+        *,
+        return_id: str = f"{DOMAIN}:electricity_return",
+        comp_id: str = f"{DOMAIN}:electricity_return_compensation",
+        return_name: str = "PSE&G Electricity Returned",
+        comp_name: str = "PSE&G Electricity Return Compensation",
+        consumption_id: str = f"{DOMAIN}:electricity_consumption",
+        cost_id: str = f"{DOMAIN}:electricity_cost",
     ) -> int:
         """Import grid-return (solar export) energy and compensation statistics into LTS."""
         if not records:
@@ -728,14 +1193,12 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         if not sorted_records:
             return 0
 
-        return_id = f"{DOMAIN}:electricity_return"
-        comp_id = f"{DOMAIN}:electricity_return_compensation"
         return_meta: StatisticMetaData = {
             "has_mean": False,
             "has_sum": True,
             "mean_type": 0,
             "unit_class": "energy",
-            "name": "PSE&G Electricity Returned",
+            "name": return_name,
             "source": DOMAIN,
             "statistic_id": return_id,
             "unit_of_measurement": "kWh",
@@ -745,14 +1208,16 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             "has_sum": True,
             "mean_type": 0,
             "unit_class": None,
-            "name": "PSE&G Electricity Return Compensation",
+            "name": comp_name,
             "source": DOMAIN,
             "statistic_id": comp_id,
             "unit_of_measurement": "USD",
         }
 
         if is_backfill:
-            await self._apply_historical_rates_to_return_records(sorted_records, tz)
+            await self._apply_historical_rates_to_return_records(
+                sorted_records, tz, consumption_id=consumption_id, cost_id=cost_id
+            )
             return await self._async_record_backfill_series(
                 sorted_records,
                 tz,
@@ -797,7 +1262,9 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         return_last = await self._query_last_stat(return_id, tz)
         comp_last = await self._query_last_stat(comp_id, tz)
         if comp_last[0] is None:
-            await self._apply_historical_rates_to_return_records(sorted_records, tz)
+            await self._apply_historical_rates_to_return_records(
+                sorted_records, tz, consumption_id=consumption_id, cost_id=cost_id
+            )
 
         inserted_max = 0
         for stat_id, value_key, meta, last_info in (
@@ -1205,6 +1672,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self,
         records: list[dict[str, Any]],
         is_backfill: bool = False,
+        *,
+        consumption_id: str = f"{DOMAIN}:electricity_consumption",
+        cost_id: str = f"{DOMAIN}:electricity_cost",
+        consumption_name: str = "PSE&G Electricity Consumption",
+        cost_name: str = "PSE&G Electricity Cost",
     ) -> int:
         """Import energy statistics and return the number of records inserted."""
         if not records:
@@ -1237,15 +1709,12 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
         sorted_records = sorted(normalized_records, key=lambda x: x["start"])
 
-        consumption_id = f"{DOMAIN}:electricity_consumption"
-        cost_id = f"{DOMAIN}:electricity_cost"
-
         consumption_meta: StatisticMetaData = {
             "has_mean": False,
             "has_sum": True,
             "mean_type": 0,
             "unit_class": "energy",
-            "name": "PSE&G Electricity Consumption",
+            "name": consumption_name,
             "source": DOMAIN,
             "statistic_id": consumption_id,
             "unit_of_measurement": "kWh",
@@ -1256,7 +1725,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             "has_sum": True,
             "mean_type": 0,
             "unit_class": None,
-            "name": "PSE&G Electricity Cost",
+            "name": cost_name,
             "source": DOMAIN,
             "statistic_id": cost_id,
             "unit_of_measurement": "USD",
@@ -1543,79 +2012,193 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             end_date_str,
         )
 
-        try:
-            records = await self.hass.async_add_executor_job(
+        migrated = self.is_migrated
+        subentries = self.electric_subentries if migrated else []
+
+        async def _fetch_history(per_meter: bool) -> Any:
+            if per_meter:
+                return await self.hass.async_add_executor_job(
+                    self.client.fetch_history_range,
+                    start_date_str,
+                    end_date_str,
+                    90,
+                    True,
+                )
+            return await self.hass.async_add_executor_job(
                 self.client.fetch_history_range,
                 start_date_str,
                 end_date_str,
                 90,
             )
-        except PsegAuthError as auth_err:
-            self.auth_required = True
-            self.status = "auth_required"
-            _LOGGER.warning(
-                "Session expired during history backfill (%s). Attempting silent re-authentication...",
-                auth_err,
-            )
-            reauth_res = await self.async_reauthenticate()
-            if reauth_res:
-                records = await self.hass.async_add_executor_job(
-                    self.client.fetch_history_range,
-                    start_date_str,
-                    end_date_str,
-                    90,
-                )
-            elif reauth_res == "skipped_cooldown":
-                raise HomeAssistantError("PSE&G re-authentication cooldown active; please retry backfill in a moment") from auth_err
-            elif reauth_res == "recaptcha_blocked":
-                raise HomeAssistantError(
-                    "PSE&G companion login temporarily blocked by Google reCAPTCHA; please retry backfill later"
-                ) from auth_err
-            elif reauth_res == "companion_error":
-                raise HomeAssistantError(
-                    "PSE&G companion service returned a temporary error; please retry backfill in a moment"
-                ) from auth_err
-            else:
+
+        fetched_history: Any = None
+        if not migrated or subentries:
+            try:
+                fetched_history = await _fetch_history(migrated)
+            except PsegAuthError as auth_err:
                 self.auth_required = True
                 self.status = "auth_required"
-                is_cookie_mode = (
-                    self.entry_data.get(CONF_AUTH_TYPE) == AUTH_TYPE_COOKIE
-                    or not self.entry_data.get(CONF_USERNAME)
+                _LOGGER.warning(
+                    "Session expired during history backfill (%s). Attempting silent re-authentication...",
+                    auth_err,
                 )
-                addon_offline = not getattr(self, "_addon_connected", False) if not is_cookie_mode else False
-                self._raise_auth_issues(str(auth_err), addon_offline=addon_offline)
-                if self.config_entry:
-                    self.config_entry.async_start_reauth(self.hass)
-                if is_cookie_mode:
+                reauth_res = await self.async_reauthenticate()
+                if reauth_res:
+                    fetched_history = await _fetch_history(migrated)
+                elif reauth_res == "skipped_cooldown":
+                    raise HomeAssistantError("PSE&G re-authentication cooldown active; please retry backfill in a moment") from auth_err
+                elif reauth_res == "recaptcha_blocked":
                     raise HomeAssistantError(
-                        "PSE&G session cookie has expired. Please re-authenticate under Settings > Devices & Services > PSE&G > Reconfigure."
+                        "PSE&G companion login temporarily blocked by Google reCAPTCHA; please retry backfill later"
                     ) from auth_err
-                if addon_offline:
+                elif reauth_res == "companion_error":
                     raise HomeAssistantError(
-                        "PSE&G companion service is unreachable. Please verify the companion add-on or Docker container is running, or re-authenticate under Settings > Devices & Services > PSE&G > Reconfigure."
+                        "PSE&G companion service returned a temporary error; please retry backfill in a moment"
                     ) from auth_err
-                raise HomeAssistantError(
-                    "Session expired or authentication failed. Please re-authenticate under Settings > Devices & Services > PSE&G."
-                ) from auth_err
+                else:
+                    self.auth_required = True
+                    self.status = "auth_required"
+                    is_cookie_mode = (
+                        self.entry_data.get(CONF_AUTH_TYPE) == AUTH_TYPE_COOKIE
+                        or not self.entry_data.get(CONF_USERNAME)
+                    )
+                    addon_offline = not getattr(self, "_addon_connected", False) if not is_cookie_mode else False
+                    self._raise_auth_issues(str(auth_err), addon_offline=addon_offline)
+                    if self.config_entry:
+                        self.config_entry.async_start_reauth(self.hass)
+                    if is_cookie_mode:
+                        raise HomeAssistantError(
+                            "PSE&G session cookie has expired. Please re-authenticate under Settings > Devices & Services > PSE&G > Reconfigure."
+                        ) from auth_err
+                    if addon_offline:
+                        raise HomeAssistantError(
+                            "PSE&G companion service is unreachable. Please verify the companion add-on or Docker container is running, "
+                            "or re-authenticate under Settings > Devices & Services > PSE&G > Reconfigure."
+                        ) from auth_err
+                    raise HomeAssistantError(
+                        "Session expired or authentication failed. Please re-authenticate under Settings > Devices & Services > PSE&G."
+                    ) from auth_err
 
-        if not records:
-            _LOGGER.warning("No historical records returned from PSE&G for %s to %s", start_date_str, end_date_str)
-            return 0
+        inserted_count = 0
+        if migrated:
+            records_by_series = fetched_history if isinstance(fetched_history, Mapping) else {}
+            if subentries and not records_by_series:
+                _LOGGER.warning(
+                    "No historical records returned from PSE&G for %s to %s",
+                    start_date_str,
+                    end_date_str,
+                )
+            elif subentries:
+                electric_series_names = filter_electric_series_names(records_by_series.keys())
+                matches = self._match_subentry_series(electric_series_names)
+                for sub in subentries:
+                    internal_id = sub.data["internal_id"]
+                    slot = int(sub.data["slot"])
+                    series_name = matches.get(internal_id)
+                    meter_records = records_by_series.get(series_name) if series_name else None
+                    if not meter_records:
+                        if not series_name and is_ambiguous_meter_match(
+                            sub.data["meter_number"], matches, electric_series_names
+                        ):
+                            _LOGGER.warning(
+                                "Skipping backfill for ambiguous electric meter (slot %s)",
+                                slot,
+                            )
+                        else:
+                            _LOGGER.debug(
+                                "No backfill records for electric meter (slot %s)",
+                                slot,
+                            )
+                        continue
+                    stat_ids = electric_statistic_ids(slot)
+                    try:
+                        inserted_count += await self.async_record_statistics(
+                            meter_records,
+                            is_backfill=True,
+                            consumption_id=stat_ids.consumption_id,
+                            cost_id=stat_ids.cost_id,
+                            consumption_name=stat_ids.consumption_name,
+                            cost_name=stat_ids.cost_name,
+                        )
+                        return_records = [
+                            {
+                                "date": r["date"],
+                                "start": r.get("start"),
+                                "kwh": r["return_kwh"],
+                                "cost": r.get("return_cost", 0.0),
+                            }
+                            for r in meter_records
+                            if "return_kwh" in r
+                        ]
+                        if return_records:
+                            await self.async_record_return_statistics(
+                                return_records,
+                                is_backfill=True,
+                                return_id=stat_ids.return_id,
+                                comp_id=stat_ids.comp_id,
+                                return_name=stat_ids.return_name,
+                                comp_name=stat_ids.comp_name,
+                                consumption_id=stat_ids.consumption_id,
+                                cost_id=stat_ids.cost_id,
+                            )
+                    except HomeAssistantError:
+                        raise
+                    except Exception as stat_err:  # noqa: BLE001
+                        _LOGGER.warning(
+                            "Could not backfill electric statistics for slot %s: %s",
+                            slot,
+                            stat_err,
+                        )
+                        continue
 
-        inserted_count = await self.async_record_statistics(records, is_backfill=True)
+                    if self._last_valid_data is not None:
+                        meters_cache = self._last_valid_data.setdefault("meters", {})
+                        meter_state = meters_cache.setdefault(
+                            internal_id, {"meter": series_name}
+                        )
+                        latest_record = meter_records[-1]
+                        meter_state["history_14d"] = meter_records[-14:]
+                        meter_state["latest_date"] = latest_record["date"]
+                        meter_state["latest_kwh"] = latest_record["kwh"]
+                        meter_state["latest_cost"] = latest_record["cost"]
+                        if len(meter_records) > 1:
+                            prev_record = meter_records[-2]
+                            meter_state["previous_date"] = prev_record["date"]
+                            meter_state["previous_kwh"] = prev_record["kwh"]
+                            meter_state["previous_cost"] = prev_record["cost"]
+        else:
+            records = fetched_history
+            if not records:
+                _LOGGER.warning("No historical records returned from PSE&G for %s to %s", start_date_str, end_date_str)
+                return 0
 
-        return_records = [
-            {
-                "date": r["date"],
-                "start": r.get("start"),
-                "kwh": r["return_kwh"],
-                "cost": r.get("return_cost", 0.0),
-            }
-            for r in records
-            if "return_kwh" in r
-        ]
-        if return_records:
-            await self.async_record_return_statistics(return_records, is_backfill=True)
+            inserted_count = await self.async_record_statistics(records, is_backfill=True)
+
+            return_records = [
+                {
+                    "date": r["date"],
+                    "start": r.get("start"),
+                    "kwh": r["return_kwh"],
+                    "cost": r.get("return_cost", 0.0),
+                }
+                for r in records
+                if "return_kwh" in r
+            ]
+            if return_records:
+                await self.async_record_return_statistics(return_records, is_backfill=True)
+
+            # Update coordinator state if backfill includes latest readings
+            latest_record = records[-1]
+            if self._last_valid_data is not None:
+                self._last_valid_data["history_14d"] = records[-14:]
+                self._last_valid_data["latest_date"] = latest_record["date"]
+                self._last_valid_data["latest_kwh"] = latest_record["kwh"]
+                self._last_valid_data["latest_cost"] = latest_record["cost"]
+                if len(records) > 1:
+                    prev_record = records[-2]
+                    self._last_valid_data["previous_date"] = prev_record["date"]
+                    self._last_valid_data["previous_kwh"] = prev_record["kwh"]
+                    self._last_valid_data["previous_cost"] = prev_record["cost"]
 
         # Also backfill Natural Gas billing periods across the requested window
         if self.has_gas_service:
@@ -1647,18 +2230,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             except Exception as gas_err:  # noqa: BLE001
                 _LOGGER.warning("Could not backfill PSE&G gas history: %s", gas_err)
 
-        # Update coordinator state if backfill includes latest readings
-        latest_record = records[-1]
         if self._last_valid_data is not None:
-            self._last_valid_data["history_14d"] = records[-14:]
-            self._last_valid_data["latest_date"] = latest_record["date"]
-            self._last_valid_data["latest_kwh"] = latest_record["kwh"]
-            self._last_valid_data["latest_cost"] = latest_record["cost"]
-            if len(records) > 1:
-                prev_record = records[-2]
-                self._last_valid_data["previous_date"] = prev_record["date"]
-                self._last_valid_data["previous_kwh"] = prev_record["kwh"]
-                self._last_valid_data["previous_cost"] = prev_record["cost"]
             self.async_set_updated_data(self._last_valid_data)
 
         _LOGGER.info("Completed PSE&G backfill: daily statistics imported: %d", inserted_count)

@@ -6,6 +6,7 @@ Cookies, passwords, MFA codes, usernames and the meter name are never included.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -16,10 +17,13 @@ from homeassistant.core import HomeAssistant
 from .const import (
     CONF_AUTH_SERVER_URL,
     CONF_COOKIE,
+    CONF_ELECTRIC_METER_NEXT_SLOT,
+    CONF_ELECTRIC_METER_SLOTS,
     CONF_MFA_CODE,
     CONF_PASSWORD,
     CONF_USERNAME,
     DOMAIN,
+    SUBENTRY_TYPE_ELECTRIC_METER,
 )
 from .coordinator import keep_alive_enabled
 
@@ -28,6 +32,8 @@ TO_REDACT = {
     CONF_PASSWORD,
     CONF_MFA_CODE,
     CONF_USERNAME,
+    # Slot map keys are internal_ids
+    CONF_ELECTRIC_METER_SLOTS,
     # Poll data: the meter name from the portal is account data
     "meter",
     "meter_number",
@@ -79,7 +85,11 @@ def _summarize_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
     """Poll data with the meter name redacted and the hourly series reduced to a count."""
     if data is None:
         return None
-    summary = async_redact_data(dict(data), TO_REDACT)
+    raw = dict(data)
+    # Remove maps keyed by raw series names (meter numbers) or internal_ids
+    raw.pop("meter_series_data", None)
+    raw.pop("meters", None)
+    summary = async_redact_data(raw, TO_REDACT)
     hourly = summary.pop("hourly_records", None)
     summary["hourly_record_count"] = len(hourly) if isinstance(hourly, list) else None
     gas = summary.pop("gas", None)
@@ -130,6 +140,36 @@ async def async_get_config_entry_diagnostics(
     }
 
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+
+    raw_subentries = getattr(entry, "subentries", None)
+    electric_subs = sorted(
+        (
+            sub
+            for sub in (
+                raw_subentries.values() if isinstance(raw_subentries, Mapping) else ()
+            )
+            if getattr(sub, "subentry_type", None) == SUBENTRY_TYPE_ELECTRIC_METER
+        ),
+        key=lambda sub: int(sub.data.get("slot", 0)),
+    )
+    match_status = (
+        getattr(coordinator, "subentry_match_status", {})
+        if coordinator is not None
+        else {}
+    )
+    diagnostics["electric_meters"] = {
+        "count": len(electric_subs),
+        "migrated": CONF_ELECTRIC_METER_SLOTS in entry.data,
+        "next_slot": entry.data.get(CONF_ELECTRIC_METER_NEXT_SLOT),
+        "subentries": [
+            {
+                "slot": sub.data.get("slot"),
+                "matched": match_status.get(sub.subentry_id),
+            }
+            for sub in electric_subs
+        ],
+    }
+
     if coordinator is None:
         return diagnostics
 

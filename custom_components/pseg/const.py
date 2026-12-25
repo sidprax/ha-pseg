@@ -14,6 +14,12 @@ CONF_GAS_MONTHLY_CHARGE = "gas_monthly_charge"
 CONF_AUTH_TYPE = "auth_type"
 CONF_KEEP_ALIVE = "keep_alive"
 CONF_PORTAL_URL = "portal_url"
+CONF_ELECTRIC_METER_SLOTS = "electric_meter_slots"
+CONF_ELECTRIC_METER_NEXT_SLOT = "electric_meter_next_slot"
+CONF_ELECTRIC_METERS = "electric_meters"
+CONF_METER = "meter"
+
+SUBENTRY_TYPE_ELECTRIC_METER = "electric_meter"
 
 AUTH_TYPE_MYMETER = "mymeter"
 AUTH_TYPE_OKTA = "okta"

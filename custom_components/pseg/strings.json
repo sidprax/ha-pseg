@@ -103,6 +103,13 @@
           "mfa_code": "6-Digit Security Code",
           "restart": "Cancel and restart sign-in"
         }
+      },
+      "select_meters": {
+        "title": "Select Electric Meters",
+        "description": "Multiple active electric meters were found on this account. Select the meters to import. The preselected meter keeps the default statistic and entity IDs; if you deselect it, the first selected meter gets them. Additional meters use a numbered suffix.",
+        "data": {
+          "electric_meters": "Electric meters"
+        }
       }
     },
     "error": {
@@ -115,12 +122,59 @@
       "invalid_cookie": "The session cookie provided was rejected or has expired.",
       "auth_server_unavailable": "The PSE&G Auth Companion Add-on is not running (port 8000 unreachable). Please install and start the companion add-on under Settings > Add-ons to use automated OTP login, or choose 'Browser Session Cookie' from the menu.",
       "invalid_code": "The verification code entered is invalid or expired.",
+      "no_meter_selected": "Select at least one electric meter.",
       "unknown": "An unexpected error occurred while communicating with PSE&G."
     },
     "abort": {
       "already_configured": "This PSE&G account is already configured.",
       "reauth_successful": "Re-authentication was successful.",
       "reconfigure_successful": "Reconfiguration was successful."
+    }
+  },
+  "config_subentries": {
+    "electric_meter": {
+      "entry_type": "Electric meter",
+      "initiate_flow": {
+        "user": "Add electric meter",
+        "reconfigure": "Reconfigure electric meter"
+      },
+      "step": {
+        "user": {
+          "title": "Add Electric Meter",
+          "description": "Select an active electric meter to import from this account.",
+          "data": {
+            "meter": "Electric meter"
+          }
+        },
+        "reconfigure": {
+          "title": "Reconfigure Electric Meter",
+          "description": "Select an active electric meter to replace {current_meter}. The selected meter continues the same sensor and long-term statistics history.",
+          "data": {
+            "meter": "Electric meter"
+          }
+        }
+      },
+      "error": {
+        "invalid_meter": "The selected electric meter is no longer available."
+      },
+      "abort": {
+        "already_configured": "This electric meter is already configured.",
+        "entry_not_loaded": "The PSE&G account must be loaded before managing electric meters.",
+        "not_migrated": "Wait for the first successful meter update before managing electric meters.",
+        "cannot_connect": "Could not read the meter list from the PSE&G portal. Try again later.",
+        "no_available_meters": "No other active electric meters are available on this account.",
+        "reconfigure_successful": "Electric meter reconfiguration was successful."
+      }
+    }
+  },
+  "issues": {
+    "electric_meter_ambiguous": {
+      "title": "Ambiguous electric meter match for {meter_title}",
+      "description": "Multiple electric meters on {entry_title} share the same meter number and could not be matched uniquely to the chart series for {meter_title}. No statistics were imported for this meter to avoid writing into the wrong history."
+    },
+    "electric_meter_replaced": {
+      "title": "Electric meter {meter_title} is no longer active",
+      "description": "The electric meter {meter_title} on {entry_title} is inactive or no longer listed on the portal and could not be switched automatically. Open Settings > Devices & Services > PSE&G and reconfigure this meter to point it to the replacement meter, or remove it."
     }
   },
   "options": {
