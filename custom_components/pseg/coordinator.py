@@ -44,8 +44,10 @@ from .const import (
     DEFAULT_ELECTRIC_RATE,
     DEFAULT_SCAN_INTERVAL_HOURS,
     DOMAIN,
+    GAS_THERM_PORTALS,
     KEEPALIVE_MAX_SECONDS,
     KEEPALIVE_MIN_SECONDS,
+    KWH_PER_THERM,
     SERVICE_TYPE_GAS,
 )
 from .gas import calculate_gas_cost
@@ -900,6 +902,99 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             statistics[-1]["start"].isoformat(),
         )
 
+    async def _async_import_gas_energy(
+        self,
+        points: list[tuple[datetime, float]],
+    ) -> None:
+        """Import gas energy in kWh for portals whose reported CCF values are therms."""
+        if self.client.base_url not in GAS_THERM_PORTALS or not points:
+            return
+
+        energy_id = f"{DOMAIN}:gas_energy"
+        try:
+            stored_energy_stats = await get_instance(self.hass).async_add_executor_job(
+                get_last_statistics,
+                self.hass,
+                1000,
+                energy_id,
+                True,
+                {"sum"},
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not read stored gas energy from LTS: %s", err)
+            return
+
+        if not stored_energy_stats.get(energy_id):
+            consumption_id = f"{DOMAIN}:gas_consumption"
+            try:
+                stored_consumption_stats = await get_instance(
+                    self.hass
+                ).async_add_executor_job(
+                    get_last_statistics,
+                    self.hass,
+                    1000,
+                    consumption_id,
+                    True,
+                    {"state"},
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not read stored gas consumption from LTS: %s", err
+                )
+                return
+
+            by_start: dict[datetime, float] = {}
+            for statistic in stored_consumption_stats.get(consumption_id, []):
+                start = statistic.get("start")
+                if isinstance(start, (int, float)) and not isinstance(start, bool):
+                    if not math.isfinite(start):
+                        continue
+                    try:
+                        start = datetime.fromtimestamp(start, tz=dt_util.UTC)
+                    except (OverflowError, OSError, ValueError):
+                        continue
+                elif isinstance(start, datetime):
+                    start = dt_util.as_utc(start)
+                else:
+                    continue
+
+                raw_state = statistic.get("state")
+                if isinstance(raw_state, bool):
+                    continue
+                try:
+                    state = float(raw_state)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(state):
+                    continue
+                by_start[start] = state
+
+            for start, ccf in points:
+                by_start[start] = ccf
+            source_points = sorted(by_start.items(), key=lambda item: item[0])
+        else:
+            source_points = sorted(points, key=lambda item: item[0])
+
+        energy_points = [
+            (start, round(ccf * KWH_PER_THERM, 4))
+            for start, ccf in source_points
+        ]
+        energy_meta: StatisticMetaData = {
+            "has_mean": False,
+            "has_sum": True,
+            "mean_type": 0,
+            "unit_class": "energy",
+            "name": "PSE&G Gas Energy",
+            "source": DOMAIN,
+            "statistic_id": energy_id,
+            "unit_of_measurement": "kWh",
+        }
+        try:
+            await self._async_import_gas_series(energy_id, energy_meta, energy_points)
+        except Exception as err:  # noqa: BLE001
+            # The gas cost import that follows must not depend on this one.
+            _LOGGER.warning("Could not import gas energy into LTS: %s", err)
+
     async def async_record_gas_statistics(
         self,
         records: list[dict[str, Any]],
@@ -948,11 +1043,13 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             "statistic_id": consumption_id,
             "unit_of_measurement": "CCF",
         }
+        consumption_points = [(item["start"], item["ccf"]) for item in normalized]
         await self._async_import_gas_series(
             consumption_id,
             consumption_meta,
-            [(item["start"], item["ccf"]) for item in normalized],
+            consumption_points,
         )
+        await self._async_import_gas_energy(consumption_points)
 
         cost_id = f"{DOMAIN}:gas_cost"
         try:

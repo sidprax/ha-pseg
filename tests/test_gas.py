@@ -12,7 +12,13 @@ import requests
 
 import tests.conftest  # noqa: F401
 from custom_components.pseg import coordinator as coordinator_module
-from custom_components.pseg.const import CONF_GAS_RATE, DOMAIN
+from custom_components.pseg.const import (
+    CONF_GAS_RATE,
+    DOMAIN,
+    KWH_PER_THERM,
+    PORTAL_URL_LI,
+    PORTAL_URL_NJ,
+)
 from custom_components.pseg.coordinator import PsegDataUpdateCoordinator
 from custom_components.pseg.gas import (
     attach_gas_costs,
@@ -31,6 +37,7 @@ from custom_components.pseg.sensor import (
     PsegGasCostSensor,
     async_setup_entry,
 )
+from custom_components.pseg.util import get_portal_url
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -571,11 +578,25 @@ def test_late_gas_sensor_is_added_once_by_coordinator_listener():
     assert len(gas_entities) == 1
 
 
-def import_all_gas_statistics(records, existing, *, gas_rate, **kwargs):
+def import_all_gas_statistics(
+    records,
+    existing,
+    *,
+    gas_rate=None,
+    client=None,
+    portal_url=None,
+    read_calls=None,
+    fail_reads=None,
+    **kwargs,
+):
     """Run gas import with a configured gas rate and collect all written series."""
     entry = MagicMock()
     entry.options = {CONF_GAS_RATE: gas_rate} if gas_rate is not None else {}
-    coordinator = PsegDataUpdateCoordinator(MagicMock(), MagicMock(), {}, config_entry=entry)
+    if client is None:
+        client = MagicMock()
+        if portal_url is not None:
+            client.base_url = portal_url
+    coordinator = PsegDataUpdateCoordinator(MagicMock(), client, {}, config_entry=entry)
     recorder = MagicMock()
 
     async def execute(func, *args):
@@ -588,7 +609,14 @@ def import_all_gas_statistics(records, existing, *, gas_rate, **kwargs):
     dt_util.as_utc.side_effect = lambda value: value.astimezone(UTC)
 
     def fake_last_stats(hass, num, stat_id, convert, types):
-        return {stat_id: list(existing.get(stat_id, []))}
+        if read_calls is not None:
+            read_calls.append((stat_id, frozenset(types)))
+        if fail_reads:
+            err = fail_reads.get((stat_id, frozenset(types))) or fail_reads.get(stat_id)
+            if err is not None:
+                raise err
+        rows = existing.get((stat_id, frozenset(types)), existing.get(stat_id, []))
+        return {stat_id: list(rows)}
 
     def capture(hass, meta, stats):
         imported[meta["statistic_id"]] = (dict(meta), list(stats))
@@ -1390,3 +1418,227 @@ def test_backfill_history_passes_recompute_gas_cost_to_gas_import():
         )
 
     asyncio.run(run())
+
+
+def test_gas_energy_metadata_conversion_and_identical_consumption():
+    records = [
+        {"start": date(2026, 7, 14), "end": date(2026, 8, 11), "ccf": 2.087},
+        {"start": date(2026, 8, 12), "end": date(2026, 9, 10), "ccf": 10.0},
+    ]
+    _, without_energy = import_all_gas_statistics(records, {})
+    _, with_energy = import_all_gas_statistics(records, {}, portal_url=PORTAL_URL_NJ)
+
+    assert "pseg:gas_energy" not in without_energy
+    assert with_energy["pseg:gas_consumption"] == without_energy["pseg:gas_consumption"]
+
+    energy_meta, energy_rows = with_energy["pseg:gas_energy"]
+    assert energy_meta == {
+        "has_mean": False,
+        "has_sum": True,
+        "mean_type": 0,
+        "unit_class": "energy",
+        "name": "PSE&G Gas Energy",
+        "source": "pseg",
+        "statistic_id": "pseg:gas_energy",
+        "unit_of_measurement": "kWh",
+    }
+    assert [row["start"] for row in energy_rows] == [
+        datetime(2026, 8, 11, 4, tzinfo=UTC),
+        datetime(2026, 9, 10, 4, tzinfo=UTC),
+    ]
+    assert [row["state"] for row in energy_rows] == [61.1639, 293.071]
+    assert [row["sum"] for row in energy_rows] == [61.1639, 354.2349]
+
+
+def test_gas_energy_first_run_seeds_history_and_prefers_fetched_values():
+    records = [
+        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
+    ]
+    existing = {
+        "pseg:gas_consumption": [
+            # The recorder returns the newest row first.
+            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "state": 99.0},
+            {"start": datetime(2026, 11, 1, 4, tzinfo=UTC).timestamp(), "state": 8.0},
+            {"start": datetime(2026, 10, 1, 4, tzinfo=UTC), "state": 5.0},
+        ],
+    }
+    read_calls = []
+    _, imported = import_all_gas_statistics(
+        records, existing, portal_url=PORTAL_URL_NJ, read_calls=read_calls
+    )
+
+    assert ("pseg:gas_energy", frozenset({"sum"})) in read_calls
+    assert ("pseg:gas_consumption", frozenset({"state"})) in read_calls
+
+    _, energy_rows = imported["pseg:gas_energy"]
+    assert [row["start"] for row in energy_rows] == [
+        datetime(2026, 10, 1, 4, tzinfo=UTC),
+        datetime(2026, 11, 1, 4, tzinfo=UTC),
+        datetime(2026, 12, 1, 5, tzinfo=UTC),
+        datetime(2027, 1, 1, 5, tzinfo=UTC),
+    ]
+    expected_states = [round(v * KWH_PER_THERM, 4) for v in (5.0, 8.0, 10.0, 20.0)]
+    assert [row["state"] for row in energy_rows] == expected_states
+    running = 0.0
+    expected_sums = []
+    for value in expected_states:
+        running += value
+        expected_sums.append(round(running, 4))
+    assert [row["sum"] for row in energy_rows] == expected_sums
+
+
+def test_gas_energy_later_run_imports_only_fetched_and_continues_sum():
+    records = [
+        {"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0},
+        {"start": date(2026, 12, 2), "end": date(2027, 1, 1), "ccf": 20.0},
+    ]
+    existing = {
+        "pseg:gas_consumption": [
+            {"start": datetime(2026, 10, 1, 4, tzinfo=UTC), "state": 50.0},
+        ],
+        "pseg:gas_energy": [
+            {"start": datetime(2026, 11, 1, 4, tzinfo=UTC), "sum": 300.0},
+            {"start": datetime(2026, 12, 1, 5, tzinfo=UTC), "sum": 593.071},
+        ],
+    }
+    read_calls = []
+    _, imported = import_all_gas_statistics(
+        records, existing, portal_url=PORTAL_URL_NJ, read_calls=read_calls
+    )
+
+    assert ("pseg:gas_consumption", frozenset({"state"})) not in read_calls
+    _, energy_rows = imported["pseg:gas_energy"]
+    starts = [row["start"] for row in energy_rows]
+    assert starts == [
+        datetime(2026, 12, 1, 5, tzinfo=UTC),
+        datetime(2027, 1, 1, 5, tzinfo=UTC),
+    ]
+    assert len(starts) == len(set(starts))
+    assert [row["state"] for row in energy_rows] == [293.071, 586.142]
+    assert [row["sum"] for row in energy_rows] == [593.071, 1179.213]
+
+
+@pytest.mark.parametrize("portal_url", [PORTAL_URL_LI, "https://mysmartenergy.example.com"])
+def test_gas_energy_skipped_for_non_allowlisted_portals(portal_url):
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    read_calls = []
+    _, imported = import_all_gas_statistics(
+        records, {}, portal_url=portal_url, read_calls=read_calls
+    )
+
+    assert "pseg:gas_energy" not in imported
+    assert all(stat_id != "pseg:gas_energy" for stat_id, _ in read_calls)
+
+
+def test_gas_energy_written_for_legacy_entry_without_stored_portal():
+    records = [{"start": date(2026, 7, 14), "end": date(2026, 8, 11), "ccf": 2.087}]
+    client = PsegClient(cookie="MM_SID=abc", portal_url=get_portal_url({}))
+    _, imported = import_all_gas_statistics(records, {}, client=client)
+
+    assert client.base_url == PORTAL_URL_NJ
+    assert imported["pseg:gas_energy"][1][0]["state"] == 61.1639
+
+
+def test_gas_energy_written_without_gas_rate_and_when_cost_read_fails(caplog):
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    _, no_rate = import_all_gas_statistics(
+        records, {}, gas_rate=None, portal_url=PORTAL_URL_NJ
+    )
+    assert set(no_rate) == {"pseg:gas_consumption", "pseg:gas_energy"}
+
+    _, cost_failed = import_all_gas_statistics(
+        records,
+        {},
+        gas_rate=1.5,
+        portal_url=PORTAL_URL_NJ,
+        fail_reads={"pseg:gas_cost": RuntimeError("cost read failed")},
+    )
+    assert set(cost_failed) == {"pseg:gas_consumption", "pseg:gas_energy"}
+    assert "Could not read stored gas costs from LTS: cost read failed" in caplog.text
+
+
+def test_gas_energy_read_failure_logs_warning_and_still_imports_cost(caplog):
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    _, imported = import_all_gas_statistics(
+        records,
+        {},
+        gas_rate=1.5,
+        portal_url=PORTAL_URL_NJ,
+        fail_reads={"pseg:gas_energy": RuntimeError("energy read failed")},
+    )
+
+    assert set(imported) == {"pseg:gas_consumption", "pseg:gas_cost"}
+    assert "Could not read stored gas energy from LTS: energy read failed" in caplog.text
+
+
+def test_gas_energy_import_failure_logs_warning_and_still_imports_cost(caplog):
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    original = PsegDataUpdateCoordinator._async_import_gas_series
+
+    async def fail_energy(self, statistic_id, metadata, points):
+        if statistic_id == "pseg:gas_energy":
+            raise RuntimeError("energy import failed")
+        await original(self, statistic_id, metadata, points)
+
+    with patch.object(PsegDataUpdateCoordinator, "_async_import_gas_series", fail_energy):
+        _, imported = import_all_gas_statistics(
+            records, {}, gas_rate=1.5, portal_url=PORTAL_URL_NJ
+        )
+
+    assert set(imported) == {"pseg:gas_consumption", "pseg:gas_cost"}
+    assert "Could not import gas energy into LTS: energy import failed" in caplog.text
+
+
+def test_gas_energy_seed_consumption_read_failure_logs_warning_and_still_imports_cost(
+    caplog,
+):
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    _, imported = import_all_gas_statistics(
+        records,
+        {},
+        gas_rate=1.5,
+        portal_url=PORTAL_URL_NJ,
+        fail_reads={
+            ("pseg:gas_consumption", frozenset({"state"})): RuntimeError(
+                "consumption read failed"
+            )
+        },
+    )
+
+    assert set(imported) == {"pseg:gas_consumption", "pseg:gas_cost"}
+    assert (
+        "Could not read stored gas consumption from LTS: consumption read failed"
+        in caplog.text
+    )
+
+
+def test_gas_energy_skips_unreadable_and_non_finite_stored_consumption_rows():
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    existing = {
+        ("pseg:gas_consumption", frozenset({"state"})): [
+            {"start": None, "state": 1.0},
+            {"start": "2026-09-01", "state": 2.0},
+            {"start": True, "state": 3.0},
+            {"start": float("nan"), "state": 4.0},
+            {"start": float("inf"), "state": 5.0},
+            {"start": datetime(2026, 9, 1, 4, tzinfo=UTC), "state": None},
+            {"start": datetime(2026, 9, 2, 4, tzinfo=UTC), "state": "bad"},
+            {"start": datetime(2026, 9, 3, 4, tzinfo=UTC), "state": True},
+            {"start": datetime(2026, 9, 4, 4, tzinfo=UTC), "state": float("nan")},
+            {"start": datetime(2026, 9, 5, 4, tzinfo=UTC), "state": float("inf")},
+            {"start": datetime(2026, 9, 6, 4, tzinfo=UTC), "state": -float("inf")},
+            {"start": datetime(2026, 10, 1, 4, tzinfo=UTC), "state": 5.0},
+        ],
+    }
+    _, imported = import_all_gas_statistics(
+        records, existing, portal_url=PORTAL_URL_NJ
+    )
+
+    _, energy_rows = imported["pseg:gas_energy"]
+    assert [row["start"] for row in energy_rows] == [
+        datetime(2026, 10, 1, 4, tzinfo=UTC),
+        datetime(2026, 12, 1, 5, tzinfo=UTC),
+    ]
+    assert [row["state"] for row in energy_rows] == [146.5355, 293.071]
+    assert [row["sum"] for row in energy_rows] == [146.5355, 439.6065]
