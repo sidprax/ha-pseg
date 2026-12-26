@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta
+from functools import partial
 import logging
 import math
 import random
@@ -24,6 +25,7 @@ from homeassistant.components.recorder.models import StatisticData, StatisticMet
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    get_metadata,
     statistics_during_period,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -1388,7 +1390,9 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         """Import gas energy for portals whose reported CCF values are therms.
 
         Stored in therms where Home Assistant supports them, otherwise in kWh.
-        The history is seeded from pseg:gas_consumption on the first run.
+        The history is seeded from pseg:gas_consumption on the first run, and
+        again when the unit changes: The recorder only relabels the statistic
+        then, it does not convert the rows that are already stored.
         """
         if self.client.base_url not in GAS_THERM_PORTALS or not points:
             return
@@ -1404,11 +1408,18 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 True,
                 {"sum"},
             )
+            stored_metadata = await get_instance(self.hass).async_add_executor_job(
+                partial(get_metadata, self.hass, statistic_ids={energy_id})
+            )
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Could not read stored gas energy from LTS: %s", err)
             return
 
-        if not stored_energy_stats.get(energy_id):
+        unit_changed = (
+            energy_id in stored_metadata
+            and stored_metadata[energy_id][1]["unit_of_measurement"] != unit
+        )
+        if unit_changed or not stored_energy_stats.get(energy_id):
             consumption_id = f"{DOMAIN}:gas_consumption"
             try:
                 stored_consumption_stats = await get_instance(

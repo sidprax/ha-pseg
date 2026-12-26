@@ -588,6 +588,7 @@ def import_all_gas_statistics(
     portal_url=None,
     read_calls=None,
     fail_reads=None,
+    stored_energy_unit="thm",
     supports_therms=True,
     **kwargs,
 ):
@@ -620,6 +621,13 @@ def import_all_gas_statistics(
         rows = existing.get((stat_id, frozenset(types)), existing.get(stat_id, []))
         return {stat_id: list(rows)}
 
+    def fake_metadata(hass, *, statistic_ids):
+        return {
+            stat_id: (1, {"unit_of_measurement": stored_energy_unit})
+            for stat_id in statistic_ids
+            if existing.get(stat_id)
+        }
+
     def capture(hass, meta, stats):
         imported[meta["statistic_id"]] = (dict(meta), list(stats))
 
@@ -629,6 +637,8 @@ def import_all_gas_statistics(
 
     with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
         coordinator_module, "UnitOfEnergy", SimpleNamespace(**units)
+    ), patch.object(
+        coordinator_module, "get_metadata", side_effect=fake_metadata
     ), patch.object(
         coordinator_module, "get_instance", return_value=recorder
     ), patch.object(
@@ -1473,6 +1483,41 @@ def test_gas_energy_falls_back_to_kwh_without_therm_support():
     assert energy_meta["unit_class"] == "energy"
     assert [row["state"] for row in energy_rows] == [61.1493, 293.0011]
     assert [row["sum"] for row in energy_rows] == [61.1493, 354.1504]
+
+
+@pytest.mark.parametrize(
+    ("stored_unit", "supports_therms", "expected_unit", "factor"),
+    [("kWh", True, "thm", 1.0), ("thm", False, "kWh", KWH_PER_THERM)],
+)
+def test_gas_energy_reseeds_all_history_when_unit_changes(
+    stored_unit, supports_therms, expected_unit, factor
+):
+    """The recorder relabels a changed unit without converting the stored rows."""
+    records = [{"start": date(2026, 11, 2), "end": date(2026, 12, 1), "ccf": 10.0}]
+    old_start = datetime(2026, 10, 1, 4, tzinfo=UTC)
+    existing = {
+        "pseg:gas_consumption": [{"start": old_start, "state": 5.0}],
+        "pseg:gas_energy": [{"start": old_start, "sum": 146.5355}],
+    }
+    _, imported = import_all_gas_statistics(
+        records,
+        existing,
+        portal_url=PORTAL_URL_NJ,
+        stored_energy_unit=stored_unit,
+        supports_therms=supports_therms,
+    )
+
+    energy_meta, energy_rows = imported["pseg:gas_energy"]
+    assert energy_meta["unit_of_measurement"] == expected_unit
+    assert [row["start"] for row in energy_rows] == [
+        old_start,
+        datetime(2026, 12, 1, 5, tzinfo=UTC),
+    ]
+    assert [row["state"] for row in energy_rows] == [
+        round(5.0 * factor, 4),
+        round(10.0 * factor, 4),
+    ]
+    assert energy_rows[-1]["sum"] == pytest.approx(15.0 * factor, abs=1e-3)
 
 
 def test_gas_energy_first_run_seeds_history_and_prefers_fetched_values():
