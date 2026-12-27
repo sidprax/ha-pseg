@@ -224,7 +224,7 @@ For PSE&G NJ, use `sensor.pseg_gas_energy` instead to show the same billing peri
 - `sensor.pseg_electricity_consumption`: Latest daily electric usage in kWh (contains `history_14d` and daily stats)
 - `sensor.pseg_electricity_cost`: Latest daily electricity cost in USD (with `rate_applied`, `rate_source`, `rate_7d_avg`, and `is_exact_portal_cost` attributes)
 - `sensor.pseg_gas_consumption`: Latest monthly natural gas billing-period usage in CCF (created when gas service is discovered)
-- `sensor.pseg_gas_energy`: The same usage as energy, in therms (`thm`; kWh before Home Assistant 2026.10). Only on PSE&G NJ, where it replaces `sensor.pseg_gas_consumption`. The Energy Dashboard uses the statistic `pseg:gas_energy`, not this sensor
+- `sensor.pseg_gas_energy`: The same usage as energy, in therms (`thm`; kWh before Home Assistant 2026.10). Only on PSE&G NJ, where it is recommended over `sensor.pseg_gas_consumption`. The Energy Dashboard uses the statistic `pseg:gas_energy`, not this sensor
 - `sensor.pseg_gas_cost`: Latest monthly natural gas billing-period cost in USD (created when gas service is discovered and either portal Dollar (`$`) data or a custom gas rate is available)
 - `sensor.pseg_meter_id`: Meter serial number and service classification
 - `sensor.pseg_latest_reading_date`: Date of the most recent recorded reading
