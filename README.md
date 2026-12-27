@@ -198,14 +198,14 @@ type: custom:pseg-energy-card
 entity: sensor.pseg_electricity_consumption
 ```
 
-For a separate Natural Gas card (automatically switches to `Monthly • MM/DD` billing periods and supports the `$` toggle when gas cost is available):
+For a separate Natural Gas card (automatically switches to `Monthly • MM/DD` billing periods in CCF and supports the `$` toggle when gas cost is available):
 
 ```yaml
 type: custom:pseg-energy-card
-entity: sensor.pseg_gas_energy
+entity: sensor.pseg_gas_consumption
 ```
 
-On utilities other than PSE&G NJ, use `sensor.pseg_gas_consumption` (CCF) instead.
+For PSE&G NJ, use `sensor.pseg_gas_energy` instead to show the same billing periods in therms (kWh before Home Assistant 2026.10).
 
 ### Options
 
