@@ -56,7 +56,7 @@ PORTAL_SERVICE_TYPES = {
 # US therm (1.054804e8 J), the same definition as Home Assistant's "thm".
 KWH_PER_THERM = 1.054804e8 / 3.6e6
 # Portals whose gas "CCF" values are confirmed to be therms. Explicit allowlist:
-# Other portals get no gas energy statistic because their CCF may be true volume.
+# Other portals get no gas energy statistic or sensor because their CCF may be true volume.
 GAS_THERM_PORTALS = frozenset({PORTAL_URL_NJ})
 DEFAULT_ELECTRIC_RATE = 0.247
 

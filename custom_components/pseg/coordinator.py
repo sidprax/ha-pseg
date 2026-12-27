@@ -304,6 +304,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         )
 
     @property
+    def has_gas_energy(self) -> bool:
+        """Return whether gas was found on a portal whose "CCF" values are therms."""
+        return self.has_gas_service and self.client.base_url in GAS_THERM_PORTALS
+
+    @property
     def has_gas_cost(self) -> bool:
         """Return whether gas cost is available from a custom rate or portal dollar data."""
         if self.gas_rate is not None:
