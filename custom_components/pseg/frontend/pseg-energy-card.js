@@ -219,6 +219,7 @@ class PsegEnergyCard extends HTMLElement {
         entity &&
         (entity.attributes?.device_class === "gas" ||
           entity.attributes?.unit_of_measurement === "CCF" ||
+          entity.attributes?.energy_unit != null ||
           (this.config.entity || "").includes("gas"))
       );
 
@@ -363,7 +364,7 @@ class PsegEnergyCard extends HTMLElement {
       if (item && (item.date || item.end || item.start)) {
         const dKey = item.date || String(item.end || item.start);
         historyMap.set(dKey, {
-          kwh: parseFloat(item.kwh ?? item.ccf) || 0,
+          kwh: parseFloat(item.kwh ?? item.energy ?? item.ccf) || 0,
           returnKwh: item.return_kwh != null ? (parseFloat(item.return_kwh) || 0) : 0,
           cost: item.cost != null ? parseFloat(item.cost) : null,
           returnCost: item.return_cost != null ? (parseFloat(item.return_cost) || 0) : 0,
@@ -522,7 +523,9 @@ class PsegEnergyCard extends HTMLElement {
     const projDisplay = showDollars
       ? `${Math.round(isGas ? avgCost : (projKwh * rate))}`
       : `${Math.round(projKwh)}`;
-    const unitLabel = showDollars ? "$" : (isGas ? "CCF" : "kWh");
+    // The gas energy sensor reports the unit of its history values (thm or kWh)
+    const usageUnit = isGas ? (entity.attributes.energy_unit || "CCF") : "kWh";
+    const unitLabel = showDollars ? "$" : escapeHtml(usageUnit);
     const avgLabel = isGas ? "Avg (Period)" : `Avg (${daysToShow}d)`;
     const projLabel = isGas ? "Avg (Bill)" : "Proj (Cycle)";
     const rateDisplay = rate.toFixed(2);
@@ -581,8 +584,8 @@ class PsegEnergyCard extends HTMLElement {
       const dayCostText = (item.cost != null && item.cost > 0) ? `$${item.cost.toFixed(2)}` : `$${(kwh * rate).toFixed(2)}`;
       const gasPeriodLabel = (item.start && item.end) ? `${item.start} to ${item.end}` : item.date;
       const gasTitle = item.cost != null
-        ? `${gasPeriodLabel}: ${kwh} CCF • $${item.cost.toFixed(2)}`
-        : `${gasPeriodLabel}: ${kwh} CCF`;
+        ? `${gasPeriodLabel}: ${kwh} ${usageUnit} • $${item.cost.toFixed(2)}`
+        : `${gasPeriodLabel}: ${kwh} ${usageUnit}`;
       const barTitle = item.isMissing
         ? `${item.date}: No Data`
         : (isGas ? gasTitle : `${item.date}: ${kwh} kWh • ${dayCostText}`);

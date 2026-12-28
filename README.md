@@ -17,7 +17,7 @@ Includes a built-in Lovelace card with 7-day and 14-day history views, solar spl
 - **Daily Smart Meter Readings**: Captures daily electricity usage (`sensor.pseg_electricity_consumption`). On PSE&G NJ accounts that also have gas, the electric service is selected before each fetch, so viewing gas in the browser does not change what the integration reads.
 - **Actual & Estimated Cost Tracking**: Queries actual dollar billing from the portal alongside kWh consumption (`sensor.pseg_electricity_cost`), exposing both exact portal billing and derived estimates.
 - **Dynamic 7-Day Average Rate Derivation**: Automatically calculates your effective electric rate (`$/kWh`) from the weighted average of the latest 7 days where both actual cost and kWh are reported by the portal. You can also supply a custom fixed rate in integration options as an override, or fall back to the default rate (`$0.247/kWh`).
-- **Natural Gas (NJ)**: On accounts that also have gas, reads the monthly gas billing periods in CCF (`sensor.pseg_gas_consumption`, statistic `pseg:gas_consumption`), publishes the corresponding energy statistic in therms (`pseg:gas_energy`; kWh before Home Assistant 2026.10) on PSE&G NJ, and tracks gas billing costs (`sensor.pseg_gas_cost`, statistic `pseg:gas_cost`) using portal Dollar (`$`) data when available or an optional custom gas rate (`$/therm` for PSE&G NJ) in options. See [Natural Gas (NJ)](#natural-gas-nj).
+- **Natural Gas (NJ)**: On accounts that also have gas, reads the monthly gas billing periods in CCF (`sensor.pseg_gas_consumption`, statistic `pseg:gas_consumption`), publishes the corresponding energy statistic in therms (`sensor.pseg_gas_energy`, statistic `pseg:gas_energy`; kWh before Home Assistant 2026.10) on PSE&G NJ, and tracks gas billing costs (`sensor.pseg_gas_cost`, statistic `pseg:gas_cost`) using portal Dollar (`$`) data when available or an optional custom gas rate (`$/therm` for PSE&G NJ) in options. See [Natural Gas (NJ)](#natural-gas-nj).
 - **Home Assistant Energy Dashboard**: Native Long-Term Statistics (LTS) support for electricity consumption and cost tracking, and for gas consumption and optional cost tracking.
 - **Historical Backfill**: Built-in action (`pseg.backfill_history`) to backfill up to 2 years of historical daily usage and billing cost directly into Home Assistant Energy statistics.
 - **Outdoor Temperature**: Records daily low, average, and high temperatures reported alongside meter readings (`sensor.pseg_outdoor_temperature`).
@@ -159,7 +159,7 @@ Accounts with more than one active electric meter can import each meter as its o
 
 For New Jersey accounts where Natural Gas is discovered, the integration exposes monthly billing reads in CCF (`pseg:gas_consumption`, matching the number on the bill) and also publishes the same values as energy in `pseg:gas_energy`, in therms (`thm`) on Home Assistant 2026.10 and later. Older versions do not support therms and get kWh instead (`therms x 29.3001`, the US therm Home Assistant uses). The Energy Dashboard displays therms from Home Assistant 2026.11, if all gas sources use `thm`; 2026.10 accepts the statistic but displays kWh. Each reading covers about 30 days and typically lags by about one month. On the first gas update after upgrading, `pseg:gas_energy` is filled from the stored `pseg:gas_consumption` history. If `pseg:gas_energy` is already stored in kWh (from v1.2.4, or from a Home Assistant version before 2026.10), the first gas update with therm support rewrites its history in therms automatically. The values are copied from `pseg:gas_consumption`, which already holds the exact therms, so keep that statistic until the update has run. If you deleted it, run `pseg.backfill_history` afterwards to correct up to 36 months. Add only one of the two (`pseg:gas_consumption` or `pseg:gas_energy`) as a gas source in the Energy Dashboard: Adding both counts gas twice. `pseg:gas_cost` works with either one.
 
-> **`pseg:gas_consumption` is deprecated for PSE&G NJ:** Its `CCF` unit is wrong for these values (see below). It keeps updating for now, but please switch your gas source in the Energy Dashboard to `pseg:gas_energy`. Utilities that report true CCF are not affected.
+> **`pseg:gas_consumption` is deprecated for PSE&G NJ:** Its `CCF` unit is wrong for these values (see below). It keeps updating for now, but please switch your gas source in the Energy Dashboard to `pseg:gas_energy`, and use `sensor.pseg_gas_energy` instead of `sensor.pseg_gas_consumption` in dashboards. Utilities that report true CCF are not affected.
 
 > **PSE&G NJ gas values are therms:** MyMeter labels them "CCF", but they match the therms on the "Total gas you used" line of your bill, after its CCF and therm conversion factors. They can therefore differ by a few percent from a meter reading. The integration keeps `pseg:gas_consumption` in `CCF` so existing statistics stay intact and publishes `pseg:gas_energy` with the correct energy unit. Converting `pseg:gas_consumption` to another volume unit in Home Assistant (such as cubic meters or cubic feet) is not accurate for PSE&G NJ, because the values are energy, not volume.
 
@@ -205,6 +205,8 @@ type: custom:pseg-energy-card
 entity: sensor.pseg_gas_consumption
 ```
 
+For PSE&G NJ, use `sensor.pseg_gas_energy` instead to show the same billing periods in therms (kWh before Home Assistant 2026.10).
+
 ### Options
 
 | Option | Type | Default | Description |
@@ -222,6 +224,7 @@ entity: sensor.pseg_gas_consumption
 - `sensor.pseg_electricity_consumption`: Latest daily electric usage in kWh (contains `history_14d` and daily stats)
 - `sensor.pseg_electricity_cost`: Latest daily electricity cost in USD (with `rate_applied`, `rate_source`, `rate_7d_avg`, and `is_exact_portal_cost` attributes)
 - `sensor.pseg_gas_consumption`: Latest monthly natural gas billing-period usage in CCF (created when gas service is discovered)
+- `sensor.pseg_gas_energy`: The same usage as energy, in therms (`thm`; kWh before Home Assistant 2026.10). Only on PSE&G NJ, where it is recommended over `sensor.pseg_gas_consumption`. The Energy Dashboard uses the statistic `pseg:gas_energy`, not this sensor
 - `sensor.pseg_gas_cost`: Latest monthly natural gas billing-period cost in USD (created when gas service is discovered and either portal Dollar (`$`) data or a custom gas rate is available)
 - `sensor.pseg_meter_id`: Meter serial number and service classification
 - `sensor.pseg_latest_reading_date`: Date of the most recent recorded reading

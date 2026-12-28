@@ -42,7 +42,7 @@ from .const import (
     CONF_ELECTRIC_METER_SLOTS,
     DOMAIN,
 )
-from .coordinator import PsegDataUpdateCoordinator
+from .coordinator import PsegDataUpdateCoordinator, gas_energy_unit
 from .gas import billing_period_days, calculate_gas_cost
 from .meters import slot_name_suffix, slot_suffix
 
@@ -151,10 +151,14 @@ async def async_setup_entry(
         PsegConnectionStatusSensor(coordinator, entry),
     ])
     gas_consumption_added = False
+    gas_energy_added = False
     gas_cost_added = False
     if coordinator.has_gas_service:
         entities.append(PsegGasConsumptionSensor(coordinator, entry))
         gas_consumption_added = True
+        if coordinator.has_gas_energy:
+            entities.append(PsegGasEnergySensor(coordinator, entry))
+            gas_energy_added = True
         if coordinator.has_gas_cost:
             entities.append(PsegGasCostSensor(coordinator, entry))
             gas_cost_added = True
@@ -202,11 +206,14 @@ async def async_setup_entry(
             async_add_entities(meter_entities, config_subentry_id=subentry.subentry_id)
 
     def _add_gas_sensor() -> None:
-        nonlocal gas_consumption_added, gas_cost_added
+        nonlocal gas_consumption_added, gas_energy_added, gas_cost_added
         new_entities: list[PsegBaseSensor] = []
         if not gas_consumption_added and coordinator.has_gas_service:
             gas_consumption_added = True
             new_entities.append(PsegGasConsumptionSensor(coordinator, entry))
+        if not gas_energy_added and coordinator.has_gas_energy:
+            gas_energy_added = True
+            new_entities.append(PsegGasEnergySensor(coordinator, entry))
         if not gas_cost_added and coordinator.has_gas_service and coordinator.has_gas_cost:
             gas_cost_added = True
             new_entities.append(PsegGasCostSensor(coordinator, entry))
@@ -416,24 +423,24 @@ def _iso_date(value: Any) -> str | None:
     return str(value)
 
 
-class PsegGasConsumptionSensor(PsegBaseSensor):
-    """Sensor for the latest natural gas billing-period usage in CCF."""
+class PsegGasUsageSensor(PsegBaseSensor):
+    """Base sensor for the latest natural gas billing-period usage."""
 
-    _attr_name = "Gas Consumption"
-    _attr_device_class = SensorDeviceClass.GAS
     _attr_state_class = None
-    _attr_native_unit_of_measurement = UnitOfVolume.CENTUM_CUBIC_FEET
     _attr_icon = "mdi:fire"
+    # Key of the usage value in each entry of the history attribute
+    _history_key: str
 
-    def __init__(self, coordinator: PsegDataUpdateCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator, entry, "gas_consumption")
+    def _usage(self, record: Mapping[str, Any]) -> float | None:
+        """Return the usage of one billing period in the sensor's native unit."""
+        raise NotImplementedError
 
     @property
     def native_value(self) -> float | None:
-        """Return the latest billing-period CCF reading."""
+        """Return the latest billing-period usage."""
         records = self._data.get("gas", []) if self._data else []
         if records:
-            return records[-1].get("ccf")
+            return self._usage(records[-1])
         if self._restored_state:
             try:
                 return float(self._restored_state.state)
@@ -466,7 +473,7 @@ class PsegGasConsumptionSensor(PsegBaseSensor):
                 "date": end_iso or start_iso,
                 "start": start_iso,
                 "end": end_iso,
-                "ccf": record.get("ccf"),
+                self._history_key: self._usage(record),
                 "cost": cost_val,
                 "is_exact_cost": is_exact,
             })
@@ -483,6 +490,76 @@ class PsegGasConsumptionSensor(PsegBaseSensor):
         if latest_cost is not None:
             attrs[ATTR_LATEST_COST] = latest_cost
         return attrs
+
+
+class PsegGasConsumptionSensor(PsegGasUsageSensor):
+    """Sensor for the latest natural gas billing-period usage in CCF."""
+
+    _attr_name = "Gas Consumption"
+    _attr_device_class = SensorDeviceClass.GAS
+    _attr_native_unit_of_measurement = UnitOfVolume.CENTUM_CUBIC_FEET
+    _history_key = "ccf"
+
+    def __init__(self, coordinator: PsegDataUpdateCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry, "gas_consumption")
+
+    def _usage(self, record: Mapping[str, Any]) -> float | None:
+        """Return the billing period's usage as reported by the portal."""
+        return record.get("ccf")
+
+
+class PsegGasEnergySensor(PsegGasUsageSensor):
+    """Sensor for the latest gas billing-period usage as energy.
+
+    In therms where Home Assistant supports them, otherwise in kWh. Only for
+    portals whose reported CCF values are therms.
+    """
+
+    _attr_name = "Gas Energy"
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _history_key = "energy"
+
+    def __init__(self, coordinator: PsegDataUpdateCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry, "gas_energy")
+        self._attr_native_unit_of_measurement, self._factor = gas_energy_unit()
+
+    def _usage(self, record: Mapping[str, Any]) -> float | None:
+        """Return the billing period's usage in the native energy unit."""
+        therms = record.get("ccf")
+        return None if therms is None else round(therms * self._factor, 4)
+
+    def _restored_attributes(self) -> Mapping[str, Any]:
+        """Return the restored attributes if they are in the current native unit.
+
+        The unit changes from kWh to therms when Home Assistant is upgraded to a
+        version that supports them.
+        """
+        attributes = self._restored_state.attributes if self._restored_state else None
+        if attributes and attributes.get("energy_unit") == self._attr_native_unit_of_measurement:
+            return attributes
+        return {}
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the latest billing-period energy.
+
+        The restored value comes from the history attribute: The restored state
+        itself is in the display unit, which the user can change.
+        """
+        if self._data and self._data.get("gas"):
+            return super().native_value
+        history = self._restored_attributes().get("history")
+        return history[-1].get("energy") if history else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the billing-period attributes and the unit of the history values."""
+        if not (self._data and self._data.get("gas")) and not self._restored_attributes():
+            return {}
+        return {
+            **super().extra_state_attributes,
+            "energy_unit": self._attr_native_unit_of_measurement,
+        }
 
 
 class PsegGasCostSensor(PsegBaseSensor):

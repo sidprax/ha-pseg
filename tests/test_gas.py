@@ -36,6 +36,7 @@ from custom_components.pseg.pseg_client import (
 from custom_components.pseg.sensor import (
     PsegGasConsumptionSensor,
     PsegGasCostSensor,
+    PsegGasEnergySensor,
     async_setup_entry,
 )
 from custom_components.pseg.util import get_portal_url
@@ -1712,3 +1713,96 @@ def test_gas_energy_skips_unreadable_and_non_finite_stored_consumption_rows():
     ]
     assert [row["state"] for row in energy_rows] == [5.0, 10.0]
     assert [row["sum"] for row in energy_rows] == [5.0, 15.0]
+
+
+def make_gas_energy_sensor(records, *, supports_therms=True, restored=None):
+    """Create a gas energy sensor for a Home Assistant with or without therms."""
+    coordinator = MagicMock()
+    coordinator.gas_rate = None
+    coordinator.data = {"gas": records} if records else None
+    coordinator._last_valid_data = None
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    units = {"KILO_WATT_HOUR": "kWh"}
+    if supports_therms:
+        units["THERM"] = "thm"
+    with patch.object(coordinator_module, "UnitOfEnergy", SimpleNamespace(**units)):
+        sensor = PsegGasEnergySensor(coordinator, entry)
+    sensor._restored_state = restored
+    return sensor
+
+
+@pytest.mark.parametrize(
+    ("supports_therms", "unit", "value"), [(True, "thm", 10.0), (False, "kWh", 293.0011)]
+)
+def test_gas_energy_sensor_value_unit_and_attributes(supports_therms, unit, value):
+    sensor = make_gas_energy_sensor(
+        [{
+            "start": date(2026, 8, 1), "end": date(2026, 8, 31), "ccf": 10.0,
+            "cost": 12.5, "is_exact_cost": True, "meter": "fake meter",
+        }],
+        supports_therms=supports_therms,
+    )
+
+    assert sensor._attr_unique_id == "entry_gas_energy"
+    assert sensor.entity_id == "sensor.pseg_gas_energy"
+    assert sensor._attr_device_class == "energy"
+    assert sensor._attr_state_class is None
+    assert sensor._attr_native_unit_of_measurement == unit
+    assert sensor.native_value == value
+    attrs = sensor.extra_state_attributes
+    assert attrs["energy_unit"] == unit
+    assert attrs["latest_cost"] == 12.5
+    assert attrs["history"] == [{
+        "date": "2026-08-31", "start": "2026-08-01", "end": "2026-08-31",
+        "energy": value, "cost": 12.5, "is_exact_cost": True,
+    }]
+
+
+def test_gas_energy_sensor_restores_native_value_despite_display_unit():
+    attributes = {"energy_unit": "thm", "history": [{"date": "2026-08-31", "energy": 10.0}]}
+    # The user chose to display MJ, so the restored state is in MJ
+    restored = SimpleNamespace(
+        state="1054.804", attributes={**attributes, "unit_of_measurement": "MJ"}
+    )
+    sensor = make_gas_energy_sensor(None, restored=restored)
+
+    assert sensor.native_value == 10.0
+    assert sensor.extra_state_attributes == attributes
+
+
+def test_gas_energy_sensor_does_not_restore_kwh_as_therms():
+    restored = SimpleNamespace(state="293.0011", attributes={
+        "energy_unit": "kWh", "history": [{"date": "2026-08-31", "energy": 293.0011}],
+    })
+    sensor = make_gas_energy_sensor(None, restored=restored)
+
+    assert sensor.native_value is None
+    assert sensor.extra_state_attributes == {}
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize(
+    ("portal_url", "expected"), [(PORTAL_URL_NJ, 1), (PORTAL_URL_LI, 0)]
+)
+def test_gas_energy_sensor_added_once_only_on_therm_portals(portal_url, expected, late):
+    gas = [{"type_id": 4, "label": "Gas"}]
+    coordinator = make_coordinator([])
+    coordinator.client.base_url = portal_url
+    coordinator.discovered_services = [] if late else gas
+    hass = MagicMock()
+    hass.data = {DOMAIN: {"entry": coordinator}}
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    entities = []
+
+    asyncio.run(async_setup_entry(hass, entry, entities.extend))
+    if late:
+        assert not any(isinstance(e, PsegGasEnergySensor) for e in entities)
+    coordinator.discovered_services = gas
+    listener = coordinator.async_add_listener.call_args.args[0]
+    listener()
+    listener()
+
+    assert sum(isinstance(e, PsegGasEnergySensor) for e in entities) == expected
+    assert sum(isinstance(e, PsegGasConsumptionSensor) for e in entities) == 1

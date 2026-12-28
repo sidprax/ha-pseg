@@ -258,6 +258,35 @@ test("gas consumption card renders multi-period history and supports dollar togg
   assert.match(dollarHtml, /\$100/);
 });
 
+test("gas energy entity renders billing periods in its own unit", () => {
+  const { Card } = browser();
+  for (const unit of ["thm", "kWh"]) {
+    // A renamed entity must still be recognized as gas
+    const html = render(Card, "sensor.heating_fuel", {
+      states: {
+        "sensor.heating_fuel": {
+          state: "89.73",
+          attributes: {
+            device_class: "energy",
+            unit_of_measurement: unit,
+            energy_unit: unit,
+            latest_date: "2026-11-30",
+            history: [
+              { date: "2026-10-28", start: "2026-09-30", end: "2026-10-28", energy: 37.6, cost: 46.84 },
+              { date: "2026-11-30", start: "2026-10-29", end: "2026-11-30", energy: 89.73, cost: null },
+            ],
+          },
+        },
+      },
+    });
+    assert.match(html, /Monthly/);
+    assert.ok(html.includes(`Usage (${unit})`));
+    assert.ok(html.includes(`2026-09-30 to 2026-10-28: 37.6 ${unit} • $46.84`));
+    assert.ok(html.includes(`2026-10-29 to 2026-11-30: 89.73 ${unit}`));
+    assert.doesNotMatch(html, /CCF/);
+  }
+});
+
 test("migrated meter device resolves status and next_update through via_device_id", () => {
   const { Card } = browser();
   const nextIso = new Date(Date.now() + 3600000).toISOString();
