@@ -373,3 +373,98 @@ test("two migrated accounts never cross-show connection status across via_device
   delete hass.entities["sensor.pseg_connection_status_2"];
   assert.doesNotMatch(render(Card, "sensor.pseg_electricity_consumption_2", hass), new RegExp(EXPIRED));
 });
+
+test("migrated gas meter devices resolve status via account device and stay isolated from meter 1 and electric", () => {
+  const { Card } = browser();
+  const nextIso = new Date(Date.now() + 3600000).toISOString();
+  const gasReading = (meterNum, ccf, cost) => ({
+    state: String(ccf),
+    attributes: {
+      device_class: "gas",
+      unit_of_measurement: "CCF",
+      meter: `${meterNum} (PGBRSGH)`,
+      period_start: "2026-10-29",
+      period_end: "2026-11-30",
+      latest_date: "2026-11-30",
+      latest_cost: cost,
+      billing_interval: "monthly",
+      history: [
+        {
+          date: "2026-11-30",
+          start: "2026-10-29",
+          end: "2026-11-30",
+          ccf,
+          cost,
+          is_exact_cost: cost !== null,
+        },
+      ],
+    },
+  });
+  const hass = {
+    states: {
+      "sensor.pseg_electricity_consumption": reading("11111111"),
+      "sensor.pseg_gas_consumption": gasReading("33333333", 41.5, 55.25),
+      "sensor.pseg_gas_consumption_2": gasReading("44444444", 12.25, null),
+      "sensor.pseg_connection_status": { state: "auth_required", attributes: {} },
+      "sensor.pseg_next_update": { state: nextIso, attributes: {} },
+      "input_boolean.pseg_display_dollars": { state: "on", attributes: {} },
+    },
+    entities: {
+      "sensor.pseg_electricity_consumption": {
+        entity_id: "sensor.pseg_electricity_consumption",
+        device_id: "elec1",
+      },
+      "sensor.pseg_gas_consumption": {
+        entity_id: "sensor.pseg_gas_consumption",
+        device_id: "gas1",
+      },
+      "sensor.pseg_gas_consumption_2": {
+        entity_id: "sensor.pseg_gas_consumption_2",
+        device_id: "gas2",
+      },
+      "sensor.pseg_connection_status": {
+        entity_id: "sensor.pseg_connection_status",
+        device_id: "account1",
+      },
+      "sensor.pseg_next_update": {
+        entity_id: "sensor.pseg_next_update",
+        device_id: "account1",
+      },
+    },
+    devices: {
+      account1: { id: "account1", via_device_id: null },
+      elec1: { id: "elec1", via_device_id: "account1" },
+      gas1: { id: "gas1", via_device_id: "account1" },
+      gas2: { id: "gas2", via_device_id: "account1" },
+    },
+  };
+
+  // Render meter 1 and electric first so their caches exist
+  const html1 = render(Card, "sensor.pseg_gas_consumption", hass);
+  assert.match(html1, /Meter \.\.\.3333/);
+  assert.match(html1, /55\.25/);
+  assert.match(html1, new RegExp(EXPIRED));
+  render(Card, "sensor.pseg_electricity_consumption", hass);
+
+  // Meter 2 shows its own reading (and falls back to CCF when it has no cost, never meter 1's cost)
+  const card2 = new Card();
+  card2.setConfig({ entity: "sensor.pseg_gas_consumption_2", show_next_update: true });
+  card2.hass = hass;
+  const html2 = card2.shadowRoot.innerHTML;
+  assert.match(html2, /Meter \.\.\.4444/);
+  assert.match(html2, /12\.25/);
+  assert.match(html2, /Usage \(CCF\)/);
+  assert.match(html2, new RegExp(EXPIRED));
+  assert.match(html2, /↻/);
+  assert.doesNotMatch(html2, /3333|55\.25|1111/);
+
+  // If meter 2 is missing (before cache), a fresh card must never show meter 1 or electric
+  const { Card: FreshCard } = browser();
+  render(FreshCard, "sensor.pseg_gas_consumption", hass);
+  render(FreshCard, "sensor.pseg_electricity_consumption", hass);
+  const missingHass = { ...hass, states: { ...hass.states } };
+  delete missingHass.states["sensor.pseg_gas_consumption_2"];
+  const missingHtml = render(FreshCard, "sensor.pseg_gas_consumption_2", missingHass);
+  assert.match(missingHtml, /Waiting for initial data/);
+  assert.doesNotMatch(missingHtml, /3333|1111|41\.5/);
+});

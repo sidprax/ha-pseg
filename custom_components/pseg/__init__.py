@@ -26,6 +26,7 @@ from .const import CONF_COOKIE, DOMAIN, KEEPALIVE_RETRY_SECONDS
 from .coordinator import (
     PsegDataUpdateCoordinator,
     async_delete_electric_meter_issues,
+    async_delete_gas_meter_issues,
     keep_alive_enabled,
     next_keep_alive_delay,
 )
@@ -178,6 +179,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         current = _subentries_snapshot(changed_entry)
         for removed_id in set(initial_subentries) - set(current):
             async_delete_electric_meter_issues(hass, entry.entry_id, removed_id)
+            async_delete_gas_meter_issues(hass, entry.entry_id, removed_id)
         if current == initial_subentries or reload_scheduled:
             return
         reload_scheduled = True
@@ -239,6 +241,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
         if coordinator is not None:
             coordinator.async_clear_electric_meter_issues()
+            coordinator.async_clear_gas_meter_issues()
         if not hass.data[DOMAIN]:
             hass.services.async_remove(DOMAIN, "backfill_history")
 

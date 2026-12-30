@@ -110,6 +110,13 @@
         "data": {
           "electric_meters": "Electric meters"
         }
+      },
+      "select_gas_meters": {
+        "title": "Select Gas Meters",
+        "description": "Multiple active natural gas meters were found on this account. Select the meters to import. The preselected meter keeps the default statistic and entity IDs; if you deselect it, the first selected meter gets them. Additional meters use a numbered suffix.",
+        "data": {
+          "gas_meters": "Gas meters"
+        }
       }
     },
     "error": {
@@ -123,6 +130,7 @@
       "auth_server_unavailable": "The PSE&G Auth Companion Add-on is not running (port 8000 unreachable). Please install and start the companion add-on under Settings > Add-ons to use automated OTP login, or choose 'Browser Session Cookie' from the menu.",
       "invalid_code": "The verification code entered is invalid or expired.",
       "no_meter_selected": "Select at least one electric meter.",
+      "no_gas_meter_selected": "Select at least one gas meter.",
       "unknown": "An unexpected error occurred while communicating with PSE&G."
     },
     "abort": {
@@ -165,6 +173,41 @@
         "no_available_meters": "No other active electric meters are available on this account.",
         "reconfigure_successful": "Electric meter reconfiguration was successful."
       }
+    },
+    "gas_meter": {
+      "entry_type": "Gas meter",
+      "initiate_flow": {
+        "user": "Add gas meter",
+        "reconfigure": "Reconfigure gas meter"
+      },
+      "step": {
+        "user": {
+          "title": "Add Gas Meter",
+          "description": "Select an active natural gas meter to import from this account.",
+          "data": {
+            "meter": "Gas meter"
+          }
+        },
+        "reconfigure": {
+          "title": "Reconfigure Gas Meter",
+          "description": "Select an active natural gas meter to replace {current_meter}. The selected meter continues the same sensor and long-term statistics history.",
+          "data": {
+            "meter": "Gas meter"
+          }
+        }
+      },
+      "error": {
+        "invalid_meter": "The selected gas meter is no longer available."
+      },
+      "abort": {
+        "already_configured": "This gas meter is already configured.",
+        "entry_not_loaded": "The PSE&G account must be loaded before managing gas meters.",
+        "no_gas_service": "This account does not have a natural gas service.",
+        "not_migrated": "Wait for the first successful gas update before managing gas meters.",
+        "cannot_connect": "Could not read the meter list from the PSE&G portal. Try again later.",
+        "no_available_meters": "No other active gas meters are available on this account.",
+        "reconfigure_successful": "Gas meter reconfiguration was successful."
+      }
     }
   },
   "issues": {
@@ -175,6 +218,14 @@
     "electric_meter_replaced": {
       "title": "Electric meter {meter_title} is no longer active",
       "description": "The electric meter {meter_title} on {entry_title} is inactive or no longer listed on the portal and could not be switched automatically. Open Settings > Devices & Services > PSE&G and reconfigure this meter to point it to the replacement meter, or remove it."
+    },
+    "gas_meter_ambiguous": {
+      "title": "Ambiguous gas meter match for {meter_title}",
+      "description": "Multiple gas meters on {entry_title} share the same meter number and could not be matched uniquely to the chart series for {meter_title}. No statistics were imported for this meter to avoid writing into the wrong history."
+    },
+    "gas_meter_replaced": {
+      "title": "Gas meter {meter_title} is no longer active",
+      "description": "The gas meter {meter_title} on {entry_title} is inactive or no longer listed on the portal and could not be switched automatically. Open Settings > Devices & Services > PSE&G and reconfigure this meter to point it to the replacement meter, or remove it."
     }
   },
   "options": {

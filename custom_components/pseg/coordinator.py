@@ -42,6 +42,9 @@ from .const import (
     CONF_ELECTRIC_METER_NEXT_SLOT,
     CONF_ELECTRIC_METER_SLOTS,
     CONF_ELECTRIC_RATE,
+    CONF_GAS_METER_HISTORY_END,
+    CONF_GAS_METER_NEXT_SLOT,
+    CONF_GAS_METER_SLOTS,
     CONF_GAS_MONTHLY_CHARGE,
     CONF_GAS_RATE,
     CONF_KEEP_ALIVE,
@@ -57,20 +60,27 @@ from .const import (
     KWH_PER_THERM,
     SERVICE_TYPE_GAS,
     SUBENTRY_TYPE_ELECTRIC_METER,
+    SUBENTRY_TYPE_GAS_METER,
 )
 from .gas import calculate_gas_cost
 from .meters import (
     RECORDED_SERIES,
+    append_gas_readings,
     append_readings,
     electric_statistic_ids,
     extract_electric_meters,
+    extract_gas_meters,
     filter_electric_series_names,
+    filter_gas_records_after_cutoff,
+    gas_statistic_ids,
     is_ambiguous_meter_match,
     match_meter_series,
     meter_title,
     move_meter_slot,
     portal_date,
     ran_alongside,
+    record_end_date,
+    update_gas_meter_history_end,
 )
 from .pseg_client import PORTAL_TIMEZONE, PsegAuthError, PsegClient, PsegConnectionError
 from .util import get_valid_auth_server_url, is_valid_auth_server_url, sanitize_url_for_logging
@@ -107,6 +117,106 @@ def async_delete_electric_meter_issues(
     """Delete all electric meter repair issues for a subentry."""
     ir.async_delete_issue(hass, DOMAIN, electric_meter_ambiguous_issue_id(entry_id, subentry_id))
     ir.async_delete_issue(hass, DOMAIN, electric_meter_replaced_issue_id(entry_id, subentry_id))
+
+
+def gas_meter_ambiguous_issue_id(entry_id: str, subentry_id: str) -> str:
+    """Return the repair issue ID for an ambiguous gas meter match."""
+    return f"gas_meter_ambiguous_{entry_id}_{subentry_id}"
+
+
+def gas_meter_replaced_issue_id(entry_id: str, subentry_id: str) -> str:
+    """Return the repair issue ID for an inactive or replaced gas meter."""
+    return f"gas_meter_replaced_{entry_id}_{subentry_id}"
+
+
+def async_delete_gas_meter_issues(
+    hass: HomeAssistant, entry_id: str, subentry_id: str
+) -> None:
+    """Delete all gas meter repair issues for a subentry."""
+    ir.async_delete_issue(hass, DOMAIN, gas_meter_ambiguous_issue_id(entry_id, subentry_id))
+    ir.async_delete_issue(hass, DOMAIN, gas_meter_replaced_issue_id(entry_id, subentry_id))
+
+
+def _parse_stat_start_utc(start: Any) -> datetime | None:
+    """Parse a recorder statistic start value into a UTC datetime."""
+    if isinstance(start, (int, float)) and not isinstance(start, bool):
+        if not math.isfinite(start):
+            return None
+        try:
+            return datetime.fromtimestamp(start, tz=dt_util.UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(start, datetime):
+        return dt_util.as_utc(start)
+    return None
+
+
+async def async_get_last_gas_period_end(
+    hass: HomeAssistant, slot: int
+) -> date | None:
+    """Return the portal-local end date of the last stored gas_consumption row for a slot.
+
+    Returns None if no rows are stored yet. Raises if the recorder cannot be read
+    or returns an invalid result.
+    """
+    stat_id = gas_statistic_ids(slot).consumption_id
+    last_stats = await get_instance(hass).async_add_executor_job(
+        get_last_statistics,
+        hass,
+        1,
+        stat_id,
+        True,
+        {"sum"},
+    )
+    if not isinstance(last_stats, Mapping):
+        raise TypeError("Recorder returned an invalid statistics result")
+    rows = last_stats.get(stat_id)
+    if rows is None:
+        return None
+    if not isinstance(rows, list):
+        raise TypeError(f"Recorder returned invalid rows for {stat_id}")
+    if not rows:
+        return None
+    starts: list[datetime] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise TypeError(f"Recorder returned an invalid row for {stat_id}")
+        parsed = _parse_stat_start_utc(row.get("start"))
+        if parsed is None:
+            raise TypeError(f"Recorder returned an invalid start for {stat_id}")
+        starts.append(parsed)
+    return max(starts).astimezone(PORTAL_TIMEZONE).date()
+
+
+def _unpack_gas_fetch(
+    fetched: Any,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Return (selected_records, meter_series_data) from fetch_gas_data output."""
+    if isinstance(fetched, Mapping):
+        selected = list(fetched.get("records") or [])
+        raw_series = fetched.get("meter_series_data")
+        series_map = (
+            {
+                name: list(records)
+                for name, records in raw_series.items()
+                if isinstance(name, str) and isinstance(records, list)
+            }
+            if isinstance(raw_series, Mapping)
+            else {}
+        )
+        return selected, series_map
+    if isinstance(fetched, list):
+        selected = list(fetched)
+        series_map: dict[str, list[dict[str, Any]]] = {}
+        for record in selected:
+            if (
+                isinstance(record, Mapping)
+                and isinstance(record.get("meter"), str)
+                and record["meter"].strip()
+            ):
+                series_map.setdefault(record["meter"], []).append(dict(record))
+        return selected, series_map
+    return [], {}
 
 
 class ReauthStatus:
@@ -177,10 +287,14 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self._last_discovery_attempt: datetime | None = None
         self.subentry_match_status: dict[str, bool] = {}
         self._tracked_subentry_issue_ids: set[str] = set()
+        self.gas_subentry_match_status: dict[str, bool] = {}
+        self._tracked_gas_subentry_issue_ids: set[str] = set()
         self._in_update: bool = False
         self._reload_after_update: bool = False
         self._gas_data: list[dict[str, Any]] | None = None
+        self._gas_meters_data: dict[str, list[dict[str, Any]]] | None = None
         self._last_gas_attempt: datetime | None = None
+        self._last_gas_subentries_key: tuple[tuple[str, str], ...] | None = None
 
         # Resolve optional user-configured rate override (None enables auto-derived 7-day average)
         user_rate = None
@@ -282,6 +396,36 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         """Return all discovered electric meters (active and inactive)."""
         return extract_electric_meters(getattr(self, "discovered_services", None) or [])
 
+    @property
+    def is_gas_migrated(self) -> bool:
+        """Return whether this entry has been migrated to gas meter subentries."""
+        entry = getattr(self, "config_entry", None)
+        if entry is None:
+            return False
+        data = getattr(entry, "data", None)
+        return isinstance(data, Mapping) and CONF_GAS_METER_SLOTS in data
+
+    @property
+    def gas_subentries(self) -> list[ConfigSubentry]:
+        """Return gas_meter subentries sorted by slot."""
+        entry = getattr(self, "config_entry", None)
+        if entry is None:
+            return []
+        raw = getattr(entry, "subentries", None)
+        if not isinstance(raw, Mapping):
+            return []
+        subs = [
+            sub
+            for sub in raw.values()
+            if getattr(sub, "subentry_type", None) == SUBENTRY_TYPE_GAS_METER
+        ]
+        return sorted(subs, key=lambda sub: int(sub.data.get("slot", 0)))
+
+    @property
+    def discovered_gas_meters(self) -> list[dict[str, Any]]:
+        """Return all discovered gas meters (active and inactive)."""
+        return extract_gas_meters(getattr(self, "discovered_services", None) or [])
+
     def async_clear_electric_meter_issues(self) -> None:
         """Delete all electric meter repair issues owned by this entry."""
         entry = getattr(self, "config_entry", None)
@@ -294,6 +438,19 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             async_delete_electric_meter_issues(self.hass, entry.entry_id, subentry_id)
         if hasattr(self, "_tracked_subentry_issue_ids"):
             self._tracked_subentry_issue_ids.clear()
+
+    def async_clear_gas_meter_issues(self) -> None:
+        """Delete all gas meter repair issues owned by this entry."""
+        entry = getattr(self, "config_entry", None)
+        if entry is None:
+            return
+        subentry_ids = set(getattr(self, "_tracked_gas_subentry_issue_ids", set()))
+        for sub in self.gas_subentries:
+            subentry_ids.add(sub.subentry_id)
+        for subentry_id in subentry_ids:
+            async_delete_gas_meter_issues(self.hass, entry.entry_id, subentry_id)
+        if hasattr(self, "_tracked_gas_subentry_issue_ids"):
+            self._tracked_gas_subentry_issue_ids.clear()
 
     @property
     def has_gas_service(self) -> bool:
@@ -316,6 +473,21 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         records = self._gas_data
         if not records and isinstance(self.data, dict):
             records = self.data.get("gas")
+        return bool(
+            isinstance(records, list)
+            and any(isinstance(r, dict) and r.get("cost") is not None for r in records)
+        )
+
+    def has_gas_cost_for_meter(self, internal_id: str) -> bool:
+        """Return whether gas cost is available for one migrated gas meter."""
+        if self.gas_rate is not None:
+            return True
+        gas_meters = getattr(self, "_gas_meters_data", None)
+        if not isinstance(gas_meters, Mapping) and isinstance(self.data, Mapping):
+            gas_meters = self.data.get("gas_meters")
+        if not isinstance(gas_meters, Mapping):
+            return False
+        records = gas_meters.get(internal_id)
         return bool(
             isinstance(records, list)
             and any(isinstance(r, dict) and r.get("cost") is not None for r in records)
@@ -1304,37 +1476,488 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 inserted_max = max(inserted_max, count)
         return inserted_max
 
+    def _match_gas_subentry_series(self, series_names: list[str]) -> dict[str, str | None]:
+        """Match configured gas meters to chart series, also if discovery failed."""
+        if discovered := self.discovered_gas_meters:
+            return match_meter_series(discovered, series_names)
+        return match_meter_series(
+            [sub.data for sub in self.gas_subentries], series_names, all_known=False
+        )
+
+    def _try_migrate_gas_entry(
+        self,
+        selected_records: list[dict[str, Any]],
+        gas_series_data: Mapping[str, list[dict[str, Any]]],
+    ) -> bool:
+        """Migrate an existing entry to a slot-1 gas_meter subentry when uniquely identified."""
+        if self.config_entry is None or self.is_gas_migrated:
+            return False
+        discovered_gas = self.discovered_gas_meters
+        if not discovered_gas or not gas_series_data or not selected_records:
+            return False
+
+        selected_name = selected_records[-1].get("meter")
+        if not isinstance(selected_name, str) or selected_name not in gas_series_data:
+            return False
+
+        matches = match_meter_series(discovered_gas, list(gas_series_data.keys()))
+        matched_meters = [
+            meter
+            for meter in discovered_gas
+            if matches.get(meter["internal_id"]) == selected_name
+        ]
+        if len(matched_meters) != 1:
+            _LOGGER.debug(
+                "Could not uniquely identify gas meter for automatic migration (matches=%d)",
+                len(matched_meters),
+            )
+            return False
+
+        meter = matched_meters[0]
+        internal_id = meter["internal_id"]
+        slots = {internal_id: 1}
+        next_slot = 2
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            data={
+                **self.config_entry.data,
+                CONF_GAS_METER_SLOTS: slots,
+                CONF_GAS_METER_NEXT_SLOT: next_slot,
+            },
+        )
+        self.entry_data[CONF_GAS_METER_SLOTS] = slots
+        self.entry_data[CONF_GAS_METER_NEXT_SLOT] = next_slot
+
+        subentry = ConfigSubentry(
+            data=MappingProxyType({
+                "internal_id": internal_id,
+                "meter_number": meter["meter_number"],
+                "rate_code": meter.get("rate_code"),
+                "slot": 1,
+            }),
+            subentry_type=SUBENTRY_TYPE_GAS_METER,
+            title=meter_title(meter, discovered_gas),
+            unique_id=internal_id,
+        )
+        self.hass.config_entries.async_add_subentry(self.config_entry, subentry)
+        _LOGGER.info("Migrated PSE&G account to gas meter subentry (slot 1)")
+        return True
+
+    def _find_gas_replacement_state(
+        self,
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[str, dict[str, Any]],
+        list[ConfigSubentry],
+        tuple[ConfigSubentry, dict[str, Any]] | None,
+    ]:
+        """Inspect discovered gas meters against configured gas subentries."""
+        discovered_gas = self.discovered_gas_meters
+        subentries = self.gas_subentries
+        if not discovered_gas or not subentries:
+            return discovered_gas, {}, [], None
+
+        discovered_by_id = {m["internal_id"]: m for m in discovered_gas}
+        affected: list[ConfigSubentry] = []
+        for sub in subentries:
+            mid = sub.data["internal_id"]
+            disc = discovered_by_id.get(mid)
+            if disc is None or not disc.get("active", True):
+                affected.append(sub)
+
+        if not affected:
+            return discovered_gas, discovered_by_id, [], None
+
+        active_meters = [m for m in discovered_gas if m.get("active", True)]
+        used_ids = {sub.data["internal_id"] for sub in subentries}
+        auto_target: tuple[ConfigSubentry, dict[str, Any]] | None = None
+        if (
+            len(affected) == 1
+            and len(active_meters) == 1
+            and active_meters[0]["internal_id"] not in used_ids
+            and not ran_alongside(
+                discovered_by_id.get(affected[0].data["internal_id"]), active_meters[0]
+            )
+        ):
+            auto_target = (affected[0], active_meters[0])
+        return discovered_gas, discovered_by_id, affected, auto_target
+
+    def _has_auto_replaceable_gas_meter(self) -> bool:
+        """Return whether a gas meter subentry is eligible for automatic replacement."""
+        if self.config_entry is None or not self.is_gas_migrated:
+            return False
+        _, _, _, auto_target = self._find_gas_replacement_state()
+        return auto_target is not None
+
+    def _gas_meter_cutoff(self, internal_id: str) -> date | None:
+        """Return the stored history cutoff date for a gas meter, or None."""
+        data = (
+            self.config_entry.data
+            if self.config_entry is not None
+            and isinstance(getattr(self.config_entry, "data", None), Mapping)
+            else self.entry_data
+        )
+        raw = data.get(CONF_GAS_METER_HISTORY_END) if isinstance(data, Mapping) else None
+        if not isinstance(raw, Mapping):
+            return None
+        value = raw.get(internal_id)
+        if not isinstance(value, str):
+            return None
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+
+    def _replaced_gas_meter_readings(
+        self,
+        sub: ConfigSubentry,
+        old_meter: Mapping[str, Any] | None,
+        gas_series_data: Mapping[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Return billing periods still in the 13-month chart for a replaced gas meter."""
+        meters: list[Mapping[str, Any]] = self.discovered_gas_meters
+        if old_meter is None:
+            old_meter = sub.data
+            meters = [*meters, old_meter]
+        old_id = sub.data["internal_id"]
+        series_name = match_meter_series(meters, list(gas_series_data.keys())).get(
+            old_id
+        )
+        if not series_name or series_name not in gas_series_data:
+            return []
+        end = portal_date(old_meter.get("end_date"))
+        records = [
+            r
+            for r in gas_series_data[series_name]
+            if end is None
+            or ((rec_end := record_end_date(r)) is not None and rec_end <= end)
+        ]
+        return filter_gas_records_after_cutoff(records, self._gas_meter_cutoff(old_id))
+
+    async def _async_check_gas_meter_replacements(
+        self, gas_series_data: Mapping[str, list[dict[str, Any]]] | None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Handle inactive or missing gas meters using the latest discovery list.
+
+        Return the old meter's billing periods by the new meter's internal_id after a switch.
+        """
+        if self.config_entry is None or not self.is_gas_migrated:
+            return {}
+        discovered_gas, discovered_by_id, affected, auto_target = (
+            self._find_gas_replacement_state()
+        )
+        if not discovered_gas:
+            # An empty or failed discovery must never count as "gone".
+            return {}
+
+        affected_ids = {sub.subentry_id for sub in affected}
+        for sub in self.gas_subentries:
+            if sub.subentry_id not in affected_ids:
+                ir.async_delete_issue(
+                    self.hass,
+                    DOMAIN,
+                    gas_meter_replaced_issue_id(self.config_entry.entry_id, sub.subentry_id),
+                )
+
+        if not affected:
+            return {}
+
+        if auto_target is not None and gas_series_data is not None:
+            sub, new_meter = auto_target
+            old_id = sub.data["internal_id"]
+            new_id = new_meter["internal_id"]
+            slot = int(sub.data["slot"])
+            try:
+                stored_end = await async_get_last_gas_period_end(self.hass, slot)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not read stored gas statistics for slot %s; "
+                    "deferring automatic meter switch: %s",
+                    slot,
+                    err,
+                )
+                return {}
+
+            earlier = self._replaced_gas_meter_readings(
+                sub, discovered_by_id.get(old_id), gas_series_data
+            )
+            earlier = filter_gas_records_after_cutoff(earlier, stored_end)
+            earlier_ends = [
+                end for r in earlier if (end := record_end_date(r)) is not None
+            ]
+            earlier_end = max(earlier_ends) if earlier_ends else None
+            cutoff_candidates = [d for d in (stored_end, earlier_end) if d is not None]
+            cutoff = max(cutoff_candidates) if cutoff_candidates else None
+
+            slots, next_slot = move_meter_slot(
+                self.config_entry.data,
+                old_id,
+                new_id,
+                slot,
+                slots_key=CONF_GAS_METER_SLOTS,
+                next_slot_key=CONF_GAS_METER_NEXT_SLOT,
+            )
+            history_end = update_gas_meter_history_end(
+                self.config_entry.data, old_id, new_id, cutoff
+            )
+            new_entry_data = {
+                **self.config_entry.data,
+                CONF_GAS_METER_SLOTS: slots,
+                CONF_GAS_METER_NEXT_SLOT: next_slot,
+            }
+            if history_end:
+                new_entry_data[CONF_GAS_METER_HISTORY_END] = history_end
+            else:
+                new_entry_data.pop(CONF_GAS_METER_HISTORY_END, None)
+
+            self.hass.config_entries.async_update_entry(
+                self.config_entry,
+                data=new_entry_data,
+            )
+            self.entry_data[CONF_GAS_METER_SLOTS] = slots
+            self.entry_data[CONF_GAS_METER_NEXT_SLOT] = next_slot
+            if history_end:
+                self.entry_data[CONF_GAS_METER_HISTORY_END] = history_end
+            else:
+                self.entry_data.pop(CONF_GAS_METER_HISTORY_END, None)
+            self.hass.config_entries.async_update_subentry(
+                self.config_entry,
+                sub,
+                data={
+                    "internal_id": new_id,
+                    "meter_number": new_meter["meter_number"],
+                    "rate_code": new_meter.get("rate_code"),
+                    "slot": slot,
+                },
+                title=meter_title(new_meter, discovered_gas),
+                unique_id=new_id,
+            )
+            async_delete_gas_meter_issues(
+                self.hass, self.config_entry.entry_id, sub.subentry_id
+            )
+            _LOGGER.info(
+                "Automatically switched gas meter subentry (slot %s) to replacement meter",
+                slot,
+            )
+            return {new_id: earlier}
+
+        if auto_target is None:
+            for sub in affected:
+                self._tracked_gas_subentry_issue_ids.add(sub.subentry_id)
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    gas_meter_replaced_issue_id(self.config_entry.entry_id, sub.subentry_id),
+                    is_fixable=False,
+                    is_persistent=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key="gas_meter_replaced",
+                    translation_placeholders={
+                        "meter_title": sub.title,
+                        "entry_title": self.config_entry.title,
+                    },
+                )
+        return {}
+
+    async def _async_record_gas_meter(
+        self,
+        slot: int,
+        records: list[dict[str, Any]],
+        *,
+        is_backfill: bool = False,
+        recompute_gas_cost: bool = False,
+    ) -> None:
+        """Record one gas meter's billing periods into the statistics of its slot."""
+        if not records:
+            return
+        stat_ids = gas_statistic_ids(slot)
+        try:
+            await self.async_record_gas_statistics(
+                records,
+                is_backfill=is_backfill,
+                recompute_gas_cost=recompute_gas_cost,
+                consumption_id=stat_ids.consumption_id,
+                energy_id=stat_ids.energy_id,
+                cost_id=stat_ids.cost_id,
+                consumption_name=stat_ids.consumption_name,
+                energy_name=stat_ids.energy_name,
+                cost_name=stat_ids.cost_name,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "Could not record gas statistics into LTS for slot %s: %s",
+                slot,
+                err,
+            )
+
+    async def _async_record_migrated_gas_meters(
+        self,
+        data: dict[str, Any],
+        gas_series_data: Mapping[str, list[dict[str, Any]]],
+        earlier: Mapping[str, list[dict[str, Any]]],
+    ) -> None:
+        """Match and record statistics for all gas_meter subentries without falling back.
+
+        earlier has a replaced meter's billing periods by the new meter's internal_id.
+        Both are written in the same write so sums continue cleanly without double counting.
+        """
+        subentries = self.gas_subentries
+        gas_series_names = list(gas_series_data.keys())
+        matches = self._match_gas_subentry_series(gas_series_names)
+
+        prev_gas_meters = (
+            self._gas_meters_data
+            if isinstance(getattr(self, "_gas_meters_data", None), Mapping)
+            else (
+                self._last_valid_data.get("gas_meters", {})
+                if isinstance(self._last_valid_data, Mapping)
+                and isinstance(self._last_valid_data.get("gas_meters"), Mapping)
+                else {}
+            )
+        )
+        gas_meters_data: dict[str, list[dict[str, Any]]] = {}
+        self.gas_subentry_match_status = {}
+        entry_id = self.config_entry.entry_id if self.config_entry else ""
+        entry_title = self.config_entry.title if self.config_entry else ""
+
+        for sub in subentries:
+            internal_id = sub.data["internal_id"]
+            slot = int(sub.data["slot"])
+            meter_number = sub.data["meter_number"]
+            series_name = matches.get(internal_id)
+
+            if series_name and series_name in gas_series_data:
+                self.gas_subentry_match_status[sub.subentry_id] = True
+                if entry_id:
+                    ir.async_delete_issue(
+                        self.hass,
+                        DOMAIN,
+                        gas_meter_ambiguous_issue_id(entry_id, sub.subentry_id),
+                    )
+                meter_records = list(gas_series_data[series_name])
+                gas_meters_data[internal_id] = meter_records
+                filtered_records = filter_gas_records_after_cutoff(
+                    meter_records, self._gas_meter_cutoff(internal_id)
+                )
+                combined = append_gas_readings(
+                    list(earlier.get(internal_id, [])), filtered_records
+                )
+                await self._async_record_gas_meter(slot, combined)
+            else:
+                self.gas_subentry_match_status[sub.subentry_id] = False
+                if earlier.get(internal_id):
+                    await self._async_record_gas_meter(slot, list(earlier[internal_id]))
+                if internal_id in prev_gas_meters and isinstance(
+                    prev_gas_meters[internal_id], list
+                ):
+                    gas_meters_data[internal_id] = list(prev_gas_meters[internal_id])
+
+                if self.discovered_gas_meters and is_ambiguous_meter_match(
+                    meter_number, matches, gas_series_names
+                ):
+                    if entry_id:
+                        self._tracked_gas_subentry_issue_ids.add(sub.subentry_id)
+                        ir.async_create_issue(
+                            self.hass,
+                            DOMAIN,
+                            gas_meter_ambiguous_issue_id(entry_id, sub.subentry_id),
+                            is_fixable=False,
+                            is_persistent=False,
+                            severity=ir.IssueSeverity.WARNING,
+                            translation_key="gas_meter_ambiguous",
+                            translation_placeholders={
+                                "meter_title": sub.title,
+                                "entry_title": entry_title,
+                            },
+                        )
+                else:
+                    _LOGGER.debug(
+                        "No chart readings for gas meter subentry (slot %s)",
+                        slot,
+                    )
+
+        self._gas_meters_data = gas_meters_data
+        data["gas_meters"] = gas_meters_data
+
     async def _async_fetch_gas_if_due(self, data: dict[str, Any]) -> None:
         """Refresh gas daily, retrying authentication failures on the next poll."""
-        if not self.has_gas_service:
+        gas_migrated = self.is_gas_migrated
+        if gas_migrated:
+            if not self.gas_subentries:
+                self.gas_subentry_match_status = {}
+                self._gas_meters_data = {}
+                self._last_gas_subentries_key = ()
+                data["gas_meters"] = {}
+                return
+        elif not self.has_gas_service:
             return
 
         now = dt_util.utcnow()
-        if self._last_gas_attempt and now - self._last_gas_attempt < timedelta(hours=24):
-            if self._gas_data is not None:
+        subentries_key = (
+            tuple((sub.subentry_id, sub.data["internal_id"]) for sub in self.gas_subentries)
+            if gas_migrated
+            else None
+        )
+        subentries_changed = (
+            gas_migrated
+            and self._last_gas_subentries_key is not None
+            and not set(subentries_key).issubset(set(self._last_gas_subentries_key))
+        )
+        need_replacement_fetch = gas_migrated and self._has_auto_replaceable_gas_meter()
+        if (
+            self._last_gas_attempt
+            and now - self._last_gas_attempt < timedelta(hours=24)
+            and not subentries_changed
+            and not need_replacement_fetch
+        ):
+            if gas_migrated:
+                await self._async_check_gas_meter_replacements(None)
+                if self._gas_meters_data is not None:
+                    data["gas_meters"] = dict(self._gas_meters_data)
+            elif self._gas_data is not None:
                 data["gas"] = self._gas_data
             return
 
         previous_attempt = self._last_gas_attempt
         self._last_gas_attempt = now
         try:
-            gas_records = await self.hass.async_add_executor_job(
-                self.client.fetch_gas_data, 13
+            fetched = await self.hass.async_add_executor_job(
+                self.client.fetch_gas_data, 13, True
             )
         except (PsegAuthError, PsegConnectionError) as err:
             if isinstance(err, PsegAuthError):
                 self._last_gas_attempt = previous_attempt
             _LOGGER.warning("Could not fetch PSE&G gas usage: %s", err)
-            if self._gas_data is not None:
+            if gas_migrated:
+                if self._gas_meters_data is not None:
+                    data["gas_meters"] = dict(self._gas_meters_data)
+            elif self._gas_data is not None:
                 data["gas"] = self._gas_data
             return
 
-        self._gas_data = gas_records
-        data["gas"] = gas_records
-        try:
-            await self.async_record_gas_statistics(gas_records)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Could not record gas statistics into LTS: %s", err)
+        selected_records, gas_series_data = _unpack_gas_fetch(fetched)
+
+        was_gas_migrated = self.is_gas_migrated
+        if not was_gas_migrated:
+            self._try_migrate_gas_entry(selected_records, gas_series_data)
+
+        if self.is_gas_migrated:
+            earlier = (
+                await self._async_check_gas_meter_replacements(gas_series_data)
+                if was_gas_migrated
+                else {}
+            )
+            await self._async_record_migrated_gas_meters(data, gas_series_data, earlier)
+            self._last_gas_subentries_key = tuple(
+                (sub.subentry_id, sub.data["internal_id"]) for sub in self.gas_subentries
+            )
+        else:
+            self._gas_data = selected_records
+            data["gas"] = selected_records
+            try:
+                await self.async_record_gas_statistics(selected_records)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Could not record gas statistics into LTS: %s", err)
 
     async def _async_import_gas_series(
         self,
@@ -1391,18 +2014,21 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     async def _async_import_gas_energy(
         self,
         points: list[tuple[datetime, float]],
+        *,
+        energy_id: str = f"{DOMAIN}:gas_energy",
+        consumption_id: str = f"{DOMAIN}:gas_consumption",
+        energy_name: str = "PSE&G Gas Energy",
     ) -> None:
         """Import gas energy for portals whose reported CCF values are therms.
 
         Stored in therms where Home Assistant supports them, otherwise in kWh.
-        The history is seeded from pseg:gas_consumption on the first run, and
-        again when the unit changes: The recorder only relabels the statistic
-        then, it does not convert the rows that are already stored.
+        The history is seeded from the slot's gas_consumption statistic on the
+        first run, and again when the unit changes: The recorder only relabels
+        the statistic then, it does not convert the rows that are already stored.
         """
         if self.client.base_url not in GAS_THERM_PORTALS or not points:
             return
 
-        energy_id = f"{DOMAIN}:gas_energy"
         unit, factor = gas_energy_unit()
         try:
             stored_energy_stats = await get_instance(self.hass).async_add_executor_job(
@@ -1425,7 +2051,6 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             and stored_metadata[energy_id][1]["unit_of_measurement"] != unit
         )
         if unit_changed or not stored_energy_stats.get(energy_id):
-            consumption_id = f"{DOMAIN}:gas_consumption"
             try:
                 stored_consumption_stats = await get_instance(
                     self.hass
@@ -1484,7 +2109,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             "has_sum": True,
             "mean_type": 0,
             "unit_class": "energy",
-            "name": "PSE&G Gas Energy",
+            "name": energy_name,
             "source": DOMAIN,
             "statistic_id": energy_id,
             "unit_of_measurement": unit,
@@ -1500,6 +2125,13 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         records: list[dict[str, Any]],
         is_backfill: bool = False,
         recompute_gas_cost: bool = False,
+        *,
+        consumption_id: str = f"{DOMAIN}:gas_consumption",
+        energy_id: str = f"{DOMAIN}:gas_energy",
+        cost_id: str = f"{DOMAIN}:gas_cost",
+        consumption_name: str = "PSE&G Gas Consumption",
+        energy_name: str = "PSE&G Gas Energy",
+        cost_name: str = "PSE&G Gas Cost",
     ) -> None:
         """Import gas billing periods into Home Assistant external statistics.
 
@@ -1532,13 +2164,12 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             return
 
         normalized.sort(key=lambda item: item["start"])
-        consumption_id = f"{DOMAIN}:gas_consumption"
         consumption_meta: StatisticMetaData = {
             "has_mean": False,
             "has_sum": True,
             "mean_type": 0,
             "unit_class": "volume",
-            "name": "PSE&G Gas Consumption",
+            "name": consumption_name,
             "source": DOMAIN,
             "statistic_id": consumption_id,
             "unit_of_measurement": "CCF",
@@ -1549,9 +2180,13 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             consumption_meta,
             consumption_points,
         )
-        await self._async_import_gas_energy(consumption_points)
+        await self._async_import_gas_energy(
+            consumption_points,
+            energy_id=energy_id,
+            consumption_id=consumption_id,
+            energy_name=energy_name,
+        )
 
-        cost_id = f"{DOMAIN}:gas_cost"
         try:
             stored_cost_stats = await get_instance(self.hass).async_add_executor_job(
                 get_last_statistics,
@@ -1616,7 +2251,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             "has_sum": True,
             "mean_type": 0,
             "unit_class": None,
-            "name": "PSE&G Gas Cost",
+            "name": cost_name,
             "source": DOMAIN,
             "statistic_id": cost_id,
             "unit_of_measurement": "USD",
@@ -2234,7 +2869,9 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     self._last_valid_data["previous_cost"] = prev_record["cost"]
 
         # Also backfill Natural Gas billing periods across the requested window
-        if self.has_gas_service:
+        gas_migrated = self.is_gas_migrated
+        gas_subentries = self.gas_subentries if gas_migrated else []
+        if (gas_migrated and gas_subentries) or (not gas_migrated and self.has_gas_service):
             try:
                 parsed_start = datetime.strptime(start_date_str, "%Y-%m-%d").date()
                 span_days = max(0, (now.date() - parsed_start).days)
@@ -2242,24 +2879,78 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             except ValueError:
                 months_back = 25
             try:
-                gas_records = await self.hass.async_add_executor_job(
-                    self.client.fetch_gas_data, months_back
-                )
-                if gas_records:
-                    self._gas_data = gas_records
-                    self._last_gas_attempt = dt_util.utcnow()
-                    await self.async_record_gas_statistics(
-                        gas_records,
-                        is_backfill=True,
-                        recompute_gas_cost=recompute_gas_cost,
+                if gas_migrated:
+                    fetched_gas = await self.hass.async_add_executor_job(
+                        self.client.fetch_gas_data, months_back, True
                     )
-                    if self._last_valid_data is not None:
-                        self._last_valid_data["gas"] = gas_records
-                    _LOGGER.info(
-                        "Completed PSE&G gas backfill: %d billing periods imported (months_back=%d)",
-                        len(gas_records),
-                        months_back,
+                    _, gas_series_data = _unpack_gas_fetch(fetched_gas)
+                    if gas_series_data:
+                        self._last_gas_attempt = dt_util.utcnow()
+                        gas_series_names = list(gas_series_data.keys())
+                        matches = self._match_gas_subentry_series(gas_series_names)
+                        gas_meters_cache = (
+                            dict(self._gas_meters_data)
+                            if isinstance(getattr(self, "_gas_meters_data", None), Mapping)
+                            else {}
+                        )
+                        for sub in gas_subentries:
+                            internal_id = sub.data["internal_id"]
+                            slot = int(sub.data["slot"])
+                            series_name = matches.get(internal_id)
+                            meter_records = (
+                                gas_series_data.get(series_name) if series_name else None
+                            )
+                            if not meter_records:
+                                if not series_name and is_ambiguous_meter_match(
+                                    sub.data["meter_number"], matches, gas_series_names
+                                ):
+                                    _LOGGER.warning(
+                                        "Skipping backfill for ambiguous gas meter (slot %s)",
+                                        slot,
+                                    )
+                                else:
+                                    _LOGGER.debug(
+                                        "No backfill records for gas meter (slot %s)",
+                                        slot,
+                                    )
+                                continue
+                            filtered_records = filter_gas_records_after_cutoff(
+                                meter_records, self._gas_meter_cutoff(internal_id)
+                            )
+                            await self._async_record_gas_meter(
+                                slot,
+                                filtered_records,
+                                is_backfill=True,
+                                recompute_gas_cost=recompute_gas_cost,
+                            )
+                            gas_meters_cache[internal_id] = list(meter_records)
+                        self._gas_meters_data = gas_meters_cache
+                        if self._last_valid_data is not None:
+                            self._last_valid_data["gas_meters"] = dict(gas_meters_cache)
+                        _LOGGER.info(
+                            "Completed PSE&G gas backfill across %d subentries (months_back=%d)",
+                            len(gas_subentries),
+                            months_back,
+                        )
+                else:
+                    gas_records = await self.hass.async_add_executor_job(
+                        self.client.fetch_gas_data, months_back
                     )
+                    if gas_records:
+                        self._gas_data = gas_records
+                        self._last_gas_attempt = dt_util.utcnow()
+                        await self.async_record_gas_statistics(
+                            gas_records,
+                            is_backfill=True,
+                            recompute_gas_cost=recompute_gas_cost,
+                        )
+                        if self._last_valid_data is not None:
+                            self._last_valid_data["gas"] = gas_records
+                        _LOGGER.info(
+                            "Completed PSE&G gas backfill: %d billing periods imported (months_back=%d)",
+                            len(gas_records),
+                            months_back,
+                        )
             except Exception as gas_err:  # noqa: BLE001
                 _LOGGER.warning("Could not backfill PSE&G gas history: %s", gas_err)
 
