@@ -28,6 +28,10 @@ from .const import (
     CONF_ELECTRIC_METER_NEXT_SLOT,
     CONF_ELECTRIC_METER_SLOTS,
     CONF_ELECTRIC_RATE,
+    CONF_GAS_METERS,
+    CONF_GAS_METER_HISTORY_END,
+    CONF_GAS_METER_NEXT_SLOT,
+    CONF_GAS_METER_SLOTS,
     CONF_GAS_MONTHLY_CHARGE,
     CONF_GAS_RATE,
     CONF_KEEP_ALIVE,
@@ -45,16 +49,26 @@ from .const import (
     MFA_METHOD_EMAIL,
     MFA_METHOD_SMS,
     PORTALS,
+    PORTAL_SERVICE_TYPES,
     SUBENTRY_TYPE_ELECTRIC_METER,
+    SUBENTRY_TYPE_GAS_METER,
 )
-from .coordinator import async_delete_electric_meter_issues, keep_alive_enabled
+from .coordinator import (
+    _unpack_gas_fetch,
+    async_delete_electric_meter_issues,
+    async_delete_gas_meter_issues,
+    async_get_last_gas_period_end,
+    keep_alive_enabled,
+)
 from .meters import (
     allocate_meter_slot,
     extract_electric_meters,
+    extract_gas_meters,
     filter_electric_series_names,
     match_meter_series,
     meter_title,
     move_meter_slot,
+    update_gas_meter_history_end,
 )
 from .pseg_client import PsegAuthError, PsegClient, PsegConnectionError
 from .util import (
@@ -82,6 +96,11 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._discovered_electric_meters: list[dict[str, Any]] = []
         self._active_electric_meters: list[dict[str, Any]] = []
         self._auto_pick_meter_id: str | None = None
+        self._discovered_gas_meters: list[dict[str, Any]] = []
+        self._active_gas_meters: list[dict[str, Any]] = []
+        self._auto_pick_gas_meter_id: str | None = None
+        self._pending_electric_data: dict[str, Any] = {}
+        self._pending_electric_subentries: list[config_entries.ConfigSubentryData] = []
 
     @property
     def _cookie_only(self) -> bool:
@@ -860,13 +879,58 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders=self._portal_placeholders,
         )
 
+    @staticmethod
+    def _build_setup_meter_selection(
+        selected_ids: list[str],
+        active_by_id: Mapping[str, Mapping[str, Any]],
+        all_meters: list[dict[str, Any]],
+        auto_pick_id: str | None,
+        *,
+        subentry_type: str,
+        slots_key: str,
+        next_slot_key: str,
+    ) -> tuple[dict[str, Any], list[config_entries.ConfigSubentryData]]:
+        """Assign slots (auto pick first when selected) and build subentry payloads."""
+        ordered_ids: list[str] = []
+        if auto_pick_id in selected_ids:
+            ordered_ids.append(auto_pick_id)
+        for mid in selected_ids:
+            if mid not in ordered_ids:
+                ordered_ids.append(mid)
+
+        slots = {mid: slot for slot, mid in enumerate(ordered_ids, start=1)}
+        next_slot = len(ordered_ids) + 1
+        subentries: list[config_entries.ConfigSubentryData] = [
+            {
+                "data": {
+                    "internal_id": mid,
+                    "meter_number": active_by_id[mid]["meter_number"],
+                    "rate_code": active_by_id[mid].get("rate_code"),
+                    "slot": slot,
+                },
+                "subentry_type": subentry_type,
+                "title": meter_title(active_by_id[mid], all_meters),
+                "unique_id": mid,
+            }
+            for mid, slot in slots.items()
+        ]
+        return {slots_key: slots, next_slot_key: next_slot}, subentries
+
     async def _async_finish_or_select_meters(
         self, title: str, data: dict[str, Any]
     ) -> FlowResult:
-        """Discover electric meters after sign-in and prompt for selection if 2+ are active."""
+        """Discover electric and gas meters after sign-in and prompt if 2+ are active."""
         entry_data = dict(data)
         self._pending_entry_title = title
         self._pending_entry_data = entry_data
+        self._discovered_electric_meters = []
+        self._active_electric_meters = []
+        self._auto_pick_meter_id = None
+        self._discovered_gas_meters = []
+        self._active_gas_meters = []
+        self._auto_pick_gas_meter_id = None
+        self._pending_electric_data = {}
+        self._pending_electric_subentries = []
 
         try:
             client = PsegClient(entry_data[CONF_COOKIE], portal_url=self._portal_url)
@@ -876,6 +940,8 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._pending_entry_data[CONF_COOKIE] = client.cookie
             all_electric = extract_electric_meters(services or [])
             active_electric = [m for m in all_electric if m.get("active", True)]
+            all_gas = extract_gas_meters(services or [])
+            active_gas = [m for m in all_gas if m.get("active", True)]
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
                 "Meter discovery during setup failed; falling back to automatic migration: %s",
@@ -883,41 +949,87 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             return self.async_create_entry(title=title, data=entry_data)
 
-        if len(active_electric) < 2:
+        if len(active_electric) < 2 and len(active_gas) < 2:
             return self.async_create_entry(title=title, data=entry_data)
 
-        auto_pick_id: str | None = None
-        try:
-            chart_data = await self.hass.async_add_executor_job(client.fetch_energy_data, 14)
-            if client.cookie:
-                entry_data[CONF_COOKIE] = client.cookie
-                self._pending_entry_data[CONF_COOKIE] = client.cookie
-            selected_name = chart_data.get("meter") if isinstance(chart_data, Mapping) else None
-            series_map = (
-                chart_data.get("meter_series_data")
-                if isinstance(chart_data, Mapping)
-                else None
-            )
-            if isinstance(selected_name, str) and isinstance(series_map, Mapping):
-                series_names = filter_electric_series_names(series_map.keys())
-                matches = match_meter_series(all_electric, series_names)
-                matched_active = [
-                    m["internal_id"]
-                    for m in active_electric
-                    if matches.get(m["internal_id"]) == selected_name
-                ]
-                if len(matched_active) == 1:
-                    auto_pick_id = matched_active[0]
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Could not determine default electric meter during setup: %s", err)
+        if len(active_electric) >= 2:
+            auto_pick_id: str | None = None
+            try:
+                chart_data = await self.hass.async_add_executor_job(
+                    client.fetch_energy_data, 14
+                )
+                if client.cookie:
+                    entry_data[CONF_COOKIE] = client.cookie
+                    self._pending_entry_data[CONF_COOKIE] = client.cookie
+                selected_name = (
+                    chart_data.get("meter") if isinstance(chart_data, Mapping) else None
+                )
+                series_map = (
+                    chart_data.get("meter_series_data")
+                    if isinstance(chart_data, Mapping)
+                    else None
+                )
+                if isinstance(selected_name, str) and isinstance(series_map, Mapping):
+                    series_names = filter_electric_series_names(series_map.keys())
+                    matches = match_meter_series(all_electric, series_names)
+                    matched_active = [
+                        m["internal_id"]
+                        for m in active_electric
+                        if matches.get(m["internal_id"]) == selected_name
+                    ]
+                    if len(matched_active) == 1:
+                        auto_pick_id = matched_active[0]
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "Could not determine default electric meter during setup: %s", err
+                )
 
-        if auto_pick_id is None:
-            auto_pick_id = active_electric[0]["internal_id"]
+            if auto_pick_id is None:
+                auto_pick_id = active_electric[0]["internal_id"]
 
-        self._discovered_electric_meters = all_electric
-        self._active_electric_meters = active_electric
-        self._auto_pick_meter_id = auto_pick_id
-        return await self.async_step_select_meters()
+            self._discovered_electric_meters = all_electric
+            self._active_electric_meters = active_electric
+            self._auto_pick_meter_id = auto_pick_id
+
+        if len(active_gas) >= 2:
+            auto_pick_gas_id: str | None = None
+            try:
+                fetched_gas = await self.hass.async_add_executor_job(
+                    client.fetch_gas_data, 13, True
+                )
+                if client.cookie:
+                    entry_data[CONF_COOKIE] = client.cookie
+                    self._pending_entry_data[CONF_COOKIE] = client.cookie
+                selected_records, gas_series_map = _unpack_gas_fetch(fetched_gas)
+                selected_gas_name = (
+                    selected_records[-1].get("meter") if selected_records else None
+                )
+                if isinstance(selected_gas_name, str) and gas_series_map:
+                    gas_matches = match_meter_series(
+                        all_gas, list(gas_series_map.keys())
+                    )
+                    matched_active_gas = [
+                        m["internal_id"]
+                        for m in active_gas
+                        if gas_matches.get(m["internal_id"]) == selected_gas_name
+                    ]
+                    if len(matched_active_gas) == 1:
+                        auto_pick_gas_id = matched_active_gas[0]
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "Could not determine default gas meter during setup: %s", err
+                )
+
+            if auto_pick_gas_id is None:
+                auto_pick_gas_id = active_gas[0]["internal_id"]
+
+            self._discovered_gas_meters = all_gas
+            self._active_gas_meters = active_gas
+            self._auto_pick_gas_meter_id = auto_pick_gas_id
+
+        if len(active_electric) >= 2:
+            return await self.async_step_select_meters()
+        return await self.async_step_select_gas_meters()
 
     async def async_step_select_meters(
         self, user_input: dict[str, Any] | None = None
@@ -936,36 +1048,20 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not selected_ids:
                 errors["base"] = "no_meter_selected"
             else:
-                ordered_ids: list[str] = []
-                if self._auto_pick_meter_id in selected_ids:
-                    ordered_ids.append(self._auto_pick_meter_id)
-                for mid in selected_ids:
-                    if mid not in ordered_ids:
-                        ordered_ids.append(mid)
-
-                slots = {mid: slot for slot, mid in enumerate(ordered_ids, start=1)}
-                next_slot = len(ordered_ids) + 1
-                subentries: list[config_entries.ConfigSubentryData] = [
-                    {
-                        "data": {
-                            "internal_id": mid,
-                            "meter_number": active_by_id[mid]["meter_number"],
-                            "rate_code": active_by_id[mid].get("rate_code"),
-                            "slot": slot,
-                        },
-                        "subentry_type": SUBENTRY_TYPE_ELECTRIC_METER,
-                        "title": meter_title(
-                            active_by_id[mid], self._discovered_electric_meters
-                        ),
-                        "unique_id": mid,
-                    }
-                    for mid, slot in slots.items()
-                ]
-                entry_data = {
-                    **self._pending_entry_data,
-                    CONF_ELECTRIC_METER_SLOTS: slots,
-                    CONF_ELECTRIC_METER_NEXT_SLOT: next_slot,
-                }
+                slots_data, subentries = self._build_setup_meter_selection(
+                    selected_ids,
+                    active_by_id,
+                    self._discovered_electric_meters,
+                    self._auto_pick_meter_id,
+                    subentry_type=SUBENTRY_TYPE_ELECTRIC_METER,
+                    slots_key=CONF_ELECTRIC_METER_SLOTS,
+                    next_slot_key=CONF_ELECTRIC_METER_NEXT_SLOT,
+                )
+                if len(self._active_gas_meters) >= 2:
+                    self._pending_electric_data = slots_data
+                    self._pending_electric_subentries = subentries
+                    return await self.async_step_select_gas_meters()
+                entry_data = {**self._pending_entry_data, **slots_data}
                 return self.async_create_entry(
                     title=self._pending_entry_title,
                     data=entry_data,
@@ -999,6 +1095,73 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_select_gas_meters(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Select which active gas meters to import on an account with multiple gas meters."""
+        errors: dict[str, str] = {}
+        active_by_id = {m["internal_id"]: m for m in self._active_gas_meters}
+
+        if user_input is not None:
+            raw_selected = user_input.get(CONF_GAS_METERS) or []
+            selected_ids: list[str] = []
+            for mid in raw_selected:
+                if mid in active_by_id and mid not in selected_ids:
+                    selected_ids.append(mid)
+
+            if not selected_ids:
+                errors["base"] = "no_gas_meter_selected"
+            else:
+                gas_slots_data, gas_subentries = self._build_setup_meter_selection(
+                    selected_ids,
+                    active_by_id,
+                    self._discovered_gas_meters,
+                    self._auto_pick_gas_meter_id,
+                    subentry_type=SUBENTRY_TYPE_GAS_METER,
+                    slots_key=CONF_GAS_METER_SLOTS,
+                    next_slot_key=CONF_GAS_METER_NEXT_SLOT,
+                )
+                entry_data = {
+                    **self._pending_entry_data,
+                    **self._pending_electric_data,
+                    **gas_slots_data,
+                }
+                subentries = [*self._pending_electric_subentries, *gas_subentries]
+                return self.async_create_entry(
+                    title=self._pending_entry_title,
+                    data=entry_data,
+                    subentries=subentries,
+                )
+
+        options = [
+            selector.SelectOptionDict(
+                value=meter["internal_id"],
+                label=meter_title(meter, self._discovered_gas_meters),
+            )
+            for meter in self._active_gas_meters
+        ]
+        default_selection = (
+            [self._auto_pick_gas_meter_id] if self._auto_pick_gas_meter_id else []
+        )
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_GAS_METERS, default=default_selection
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=options,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(
+            step_id="select_gas_meters",
+            data_schema=schema,
+            errors=errors,
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(
@@ -1013,16 +1176,63 @@ class PsegConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         cls, config_entry: config_entries.ConfigEntry
     ) -> dict[str, type[config_entries.ConfigSubentryFlow]]:
         """Return subentries supported by this handler."""
-        return {SUBENTRY_TYPE_ELECTRIC_METER: ElectricMeterSubentryFlow}
+        supported: dict[str, type[config_entries.ConfigSubentryFlow]] = {
+            SUBENTRY_TYPE_ELECTRIC_METER: ElectricMeterSubentryFlow,
+        }
+        data = getattr(config_entry, "data", None)
+        raw_subentries = getattr(config_entry, "subentries", None)
+        has_gas_subentry = isinstance(raw_subentries, Mapping) and any(
+            getattr(sub, "subentry_type", None) == SUBENTRY_TYPE_GAS_METER
+            for sub in raw_subentries.values()
+        )
+        if has_gas_subentry or (
+            isinstance(data, Mapping)
+            and (
+                CONF_GAS_METER_SLOTS in data
+                or get_portal_url(data) in PORTAL_SERVICE_TYPES
+            )
+        ):
+            supported[SUBENTRY_TYPE_GAS_METER] = GasMeterSubentryFlow
+        return supported
 
 
-class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
-    """Handle adding and reconfiguring electric_meter config subentries."""
+class _BaseMeterSubentryFlow(config_entries.ConfigSubentryFlow):
+    """Shared flow for adding and reconfiguring electric or gas meter subentries."""
+
+    _subentry_type: str
+    _slots_key: str
+    _next_slot_key: str
+
+    def _get_discovered_meters(self, coordinator: Any) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    async def _async_refresh_discovered_meters(
+        self, coordinator: Any
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _delete_issues(self, entry_id: str, subentry_id: str) -> None:
+        raise NotImplementedError
+
+    def _check_service_abort(
+        self, entry: config_entries.ConfigEntry, coordinator: Any
+    ) -> str | None:
+        return None
+
+    async def _async_prepare_slot_move_data(
+        self,
+        entry: config_entries.ConfigEntry,
+        old_internal_id: str,
+        new_internal_id: str,
+        slot: int,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Return (extra_entry_data, abort_reason) before moving a slot to new_internal_id."""
+        return None, None
 
     async def _async_get_available_meters(
         self, entry: config_entries.ConfigEntry, *, refresh: bool
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
-        """Return (all_electric_meters, available_active_meters, abort_reason).
+        """Return (all_meters, available_active_meters, abort_reason).
 
         refresh reads the meter list from the portal again, so that a meter added
         there since the last start is offered.
@@ -1032,14 +1242,18 @@ class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
         coordinator = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
         if coordinator is None:
             return [], [], "entry_not_loaded"
-        if CONF_ELECTRIC_METER_SLOTS not in entry.data:
+        if service_abort := self._check_service_abort(entry, coordinator):
+            return [], [], service_abort
+        if self._slots_key not in entry.data:
             return [], [], "not_migrated"
 
-        all_electric = coordinator.discovered_electric_meters
+        all_meters = self._get_discovered_meters(coordinator)
         # A running backfill can take minutes: Use the known list meanwhile.
-        if not all_electric or (refresh and not coordinator.portal_busy):
-            all_electric = await coordinator.async_refresh_discovery()
-        if not all_electric:
+        if not all_meters or (refresh and not coordinator.portal_busy):
+            all_meters = await self._async_refresh_discovered_meters(coordinator)
+        if not all_meters:
+            if service_abort := self._check_service_abort(entry, coordinator):
+                return [], [], service_abort
             return [], [], "cannot_connect"
 
         raw_subentries = getattr(entry, "subentries", None)
@@ -1048,26 +1262,26 @@ class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
             for sub in (
                 raw_subentries.values() if isinstance(raw_subentries, Mapping) else ()
             )
-            if getattr(sub, "subentry_type", None) == SUBENTRY_TYPE_ELECTRIC_METER
+            if getattr(sub, "subentry_type", None) == self._subentry_type
         }
         available = [
             meter
-            for meter in all_electric
+            for meter in all_meters
             if meter.get("active", True) and meter["internal_id"] not in used_ids
         ]
         if not available:
-            return all_electric, [], "no_available_meters"
-        return all_electric, available, None
+            return all_meters, [], "no_available_meters"
+        return all_meters, available, None
 
     @staticmethod
     def _build_meter_schema(
-        available: list[dict[str, Any]], all_electric: list[dict[str, Any]]
+        available: list[dict[str, Any]], all_meters: list[dict[str, Any]]
     ) -> vol.Schema:
-        """Build a single-select schema for choosing an electric meter."""
+        """Build a single-select schema for choosing a meter."""
         options = [
             selector.SelectOptionDict(
                 value=meter["internal_id"],
-                label=meter_title(meter, all_electric),
+                label=meter_title(meter, all_meters),
             )
             for meter in available
         ]
@@ -1085,9 +1299,9 @@ class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.SubentryFlowResult:
-        """Add an active electric meter that does not have a subentry yet."""
+        """Add an active meter that does not have a subentry yet."""
         entry = self._get_entry()
-        all_electric, available, abort_reason = await self._async_get_available_meters(
+        all_meters, available, abort_reason = await self._async_get_available_meters(
             entry, refresh=user_input is None
         )
         if abort_reason:
@@ -1102,17 +1316,22 @@ class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
             if meter is None:
                 errors["base"] = "invalid_meter"
             else:
-                slot, slots, next_slot = allocate_meter_slot(entry.data, internal_id)
+                slot, slots, next_slot = allocate_meter_slot(
+                    entry.data,
+                    internal_id,
+                    slots_key=self._slots_key,
+                    next_slot_key=self._next_slot_key,
+                )
                 self.hass.config_entries.async_update_entry(
                     entry,
                     data={
                         **entry.data,
-                        CONF_ELECTRIC_METER_SLOTS: slots,
-                        CONF_ELECTRIC_METER_NEXT_SLOT: next_slot,
+                        self._slots_key: slots,
+                        self._next_slot_key: next_slot,
                     },
                 )
                 return self.async_create_entry(
-                    title=meter_title(meter, all_electric),
+                    title=meter_title(meter, all_meters),
                     data={
                         "internal_id": internal_id,
                         "meter_number": meter["meter_number"],
@@ -1124,17 +1343,17 @@ class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=self._build_meter_schema(available, all_electric),
+            data_schema=self._build_meter_schema(available, all_meters),
             errors=errors,
         )
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.SubentryFlowResult:
-        """Point an existing electric meter subentry at another active, unused meter."""
+        """Point an existing meter subentry at another active, unused meter."""
         entry = self._get_entry()
         subentry = self._get_reconfigure_subentry()
-        all_electric, available, abort_reason = await self._async_get_available_meters(
+        all_meters, available, abort_reason = await self._async_get_available_meters(
             entry, refresh=user_input is None
         )
         if abort_reason:
@@ -1151,20 +1370,35 @@ class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
             else:
                 old_internal_id = subentry.data["internal_id"]
                 slot = int(subentry.data["slot"])
-                slots, next_slot = move_meter_slot(
-                    entry.data, old_internal_id, new_internal_id, slot
+                extra_data, move_abort = await self._async_prepare_slot_move_data(
+                    entry, old_internal_id, new_internal_id, slot
                 )
+                if move_abort:
+                    return self.async_abort(reason=move_abort)
+                slots, next_slot = move_meter_slot(
+                    entry.data,
+                    old_internal_id,
+                    new_internal_id,
+                    slot,
+                    slots_key=self._slots_key,
+                    next_slot_key=self._next_slot_key,
+                )
+                new_entry_data = {
+                    **entry.data,
+                    self._slots_key: slots,
+                    self._next_slot_key: next_slot,
+                }
+                if extra_data:
+                    for key, value in extra_data.items():
+                        if value:
+                            new_entry_data[key] = value
+                        else:
+                            new_entry_data.pop(key, None)
                 self.hass.config_entries.async_update_entry(
                     entry,
-                    data={
-                        **entry.data,
-                        CONF_ELECTRIC_METER_SLOTS: slots,
-                        CONF_ELECTRIC_METER_NEXT_SLOT: next_slot,
-                    },
+                    data=new_entry_data,
                 )
-                async_delete_electric_meter_issues(
-                    self.hass, entry.entry_id, subentry.subentry_id
-                )
+                self._delete_issues(entry.entry_id, subentry.subentry_id)
                 return self.async_update_and_abort(
                     entry,
                     subentry,
@@ -1174,16 +1408,94 @@ class ElectricMeterSubentryFlow(config_entries.ConfigSubentryFlow):
                         "rate_code": new_meter.get("rate_code"),
                         "slot": slot,
                     },
-                    title=meter_title(new_meter, all_electric),
+                    title=meter_title(new_meter, all_meters),
                     unique_id=new_internal_id,
                 )
 
         return self.async_show_form(
             step_id="reconfigure",
-            data_schema=self._build_meter_schema(available, all_electric),
+            data_schema=self._build_meter_schema(available, all_meters),
             description_placeholders={"current_meter": subentry.title},
             errors=errors,
         )
+
+
+class ElectricMeterSubentryFlow(_BaseMeterSubentryFlow):
+    """Handle adding and reconfiguring electric_meter config subentries."""
+
+    _subentry_type = SUBENTRY_TYPE_ELECTRIC_METER
+    _slots_key = CONF_ELECTRIC_METER_SLOTS
+    _next_slot_key = CONF_ELECTRIC_METER_NEXT_SLOT
+
+    def _get_discovered_meters(self, coordinator: Any) -> list[dict[str, Any]]:
+        return coordinator.discovered_electric_meters
+
+    async def _async_refresh_discovered_meters(
+        self, coordinator: Any
+    ) -> list[dict[str, Any]]:
+        return await coordinator.async_refresh_discovery()
+
+    def _delete_issues(self, entry_id: str, subentry_id: str) -> None:
+        async_delete_electric_meter_issues(self.hass, entry_id, subentry_id)
+
+
+class GasMeterSubentryFlow(_BaseMeterSubentryFlow):
+    """Handle adding and reconfiguring gas_meter config subentries."""
+
+    _subentry_type = SUBENTRY_TYPE_GAS_METER
+    _slots_key = CONF_GAS_METER_SLOTS
+    _next_slot_key = CONF_GAS_METER_NEXT_SLOT
+
+    def _get_discovered_meters(self, coordinator: Any) -> list[dict[str, Any]]:
+        return coordinator.discovered_gas_meters
+
+    async def _async_refresh_discovered_meters(
+        self, coordinator: Any
+    ) -> list[dict[str, Any]]:
+        await coordinator.async_refresh_discovery()
+        return coordinator.discovered_gas_meters
+
+    def _delete_issues(self, entry_id: str, subentry_id: str) -> None:
+        async_delete_gas_meter_issues(self.hass, entry_id, subentry_id)
+
+    async def _async_prepare_slot_move_data(
+        self,
+        entry: config_entries.ConfigEntry,
+        old_internal_id: str,
+        new_internal_id: str,
+        slot: int,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Persist the history cutoff for the replacement gas meter before switching."""
+        try:
+            stored_end = await async_get_last_gas_period_end(self.hass, slot)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "Could not read stored gas statistics for slot %s; aborting reconfigure: %s",
+                slot,
+                err,
+            )
+            return None, "cannot_connect"
+        history_end = update_gas_meter_history_end(
+            entry.data, old_internal_id, new_internal_id, stored_end
+        )
+        return {CONF_GAS_METER_HISTORY_END: history_end}, None
+
+    def _check_service_abort(
+        self, entry: config_entries.ConfigEntry, coordinator: Any
+    ) -> str | None:
+        if (
+            self._slots_key not in entry.data
+            and not coordinator.has_gas_service
+            and getattr(coordinator, "_discovery_attempted", False)
+        ):
+            return "no_gas_service"
+        if (
+            self._slots_key in entry.data
+            and not coordinator.has_gas_service
+            and bool(getattr(coordinator, "discovered_services", None))
+        ):
+            return "no_gas_service"
+        return None
 
 
 class PsegOptionsFlowHandler(config_entries.OptionsFlowWithReload):

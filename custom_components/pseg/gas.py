@@ -122,9 +122,13 @@ def parse_gas_data(data: Any) -> list[dict[str, Any]]:
 
 
 def parse_gas_cost_data(
-    data: Any, *, meter: str | None = None
+    data: Any, *, meter: str | None = None, allow_fallback: bool = True
 ) -> dict[tuple[date, date], float]:
-    """Extract billing-period dollar costs keyed by (start, end) from Dollar ($) ChartData."""
+    """Extract billing-period dollar costs keyed by (start, end) from Dollar ($) ChartData.
+
+    When allow_fallback is False, only a Dollar series whose name matches ``meter``
+    is returned (never another meter's series).
+    """
     chart_data = data.get("Data") if isinstance(data, dict) else None
     series_list = chart_data.get("series") if isinstance(chart_data, dict) else None
     if not isinstance(series_list, list):
@@ -156,6 +160,12 @@ def parse_gas_cost_data(
 
     if not candidates:
         return {}
+
+    if not allow_fallback:
+        if meter is None:
+            return {}
+        matched = [costs for name, costs in candidates if name == meter]
+        return matched[0] if matched else {}
 
     if meter is not None:
         matched = [costs for name, costs in candidates if name == meter]

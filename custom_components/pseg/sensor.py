@@ -40,7 +40,9 @@ from .const import (
     ATTR_TEMPERATURE_HIGH,
     ATTR_TEMPERATURE_LOW,
     CONF_ELECTRIC_METER_SLOTS,
+    CONF_GAS_METER_SLOTS,
     DOMAIN,
+    GAS_THERM_PORTALS,
 )
 from .coordinator import PsegDataUpdateCoordinator, gas_energy_unit
 from .gas import billing_period_days, calculate_gas_cost
@@ -49,11 +51,15 @@ from .meters import slot_name_suffix, slot_suffix
 _LOGGER = logging.getLogger(__name__)
 
 
-def _meter_device_info(entry: ConfigEntry, slot: int, meter_number: str | None) -> dict[str, Any]:
-    """Return the device details of one electric meter."""
+def _meter_device_info(
+    entry: ConfigEntry, slot: int, meter_number: str | None, *, gas: bool = False
+) -> dict[str, Any]:
+    """Return the device details of one electric or gas meter."""
+    id_prefix = "gas_meter" if gas else "meter"
+    name_prefix = "MyMeter Gas" if gas else "MyMeter"
     return {
-        "identifiers": {(DOMAIN, f"{entry.entry_id}_meter_{slot}")},
-        "name": f"MyMeter{slot_name_suffix(slot)}",
+        "identifiers": {(DOMAIN, f"{entry.entry_id}_{id_prefix}_{slot}")},
+        "name": f"{name_prefix}{slot_name_suffix(slot)}",
         "manufacturer": "Public Service Enterprise Group",
         "model": "Smart AMI Meter",
         "serial_number": meter_number,
@@ -61,7 +67,11 @@ def _meter_device_info(entry: ConfigEntry, slot: int, meter_number: str | None) 
 
 
 def _async_register_meter_devices(
-    hass: HomeAssistant, entry: ConfigEntry, subentries: list[ConfigSubentry]
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    subentries: list[ConfigSubentry],
+    *,
+    gas: bool = False,
 ) -> None:
     """Register the meter devices and link them to the account device."""
     dev_reg = dr.async_get(hass)
@@ -79,7 +89,7 @@ def _async_register_meter_devices(
     }
     for subentry in subentries:
         slot = int(subentry.data["slot"])
-        info = _meter_device_info(entry, slot, subentry.data["meter_number"])
+        info = _meter_device_info(entry, slot, subentry.data["meter_number"], gas=gas)
         is_new = known.isdisjoint(info["identifiers"])
         device = dev_reg.async_get_or_create(
             config_entry_id=entry.entry_id,
@@ -134,7 +144,9 @@ async def async_setup_entry(
     except Exception as err:
         _LOGGER.warning("Could not run entity registry migration: %s", err)
 
-    is_migrated = isinstance(getattr(entry, "data", None), Mapping) and CONF_ELECTRIC_METER_SLOTS in entry.data
+    entry_data = getattr(entry, "data", None)
+    is_migrated = isinstance(entry_data, Mapping) and CONF_ELECTRIC_METER_SLOTS in entry_data
+    is_gas_migrated = isinstance(entry_data, Mapping) and CONF_GAS_METER_SLOTS in entry_data
 
     entities: list[PsegBaseSensor] = []
     if not is_migrated:
@@ -153,7 +165,7 @@ async def async_setup_entry(
     gas_consumption_added = False
     gas_energy_added = False
     gas_cost_added = False
-    if coordinator.has_gas_service:
+    if not is_gas_migrated and coordinator.has_gas_service:
         entities.append(PsegGasConsumptionSensor(coordinator, entry))
         gas_consumption_added = True
         if coordinator.has_gas_energy:
@@ -165,6 +177,8 @@ async def async_setup_entry(
 
     if is_migrated:
         _async_register_meter_devices(hass, entry, coordinator.electric_subentries)
+    if is_gas_migrated:
+        _async_register_meter_devices(hass, entry, coordinator.gas_subentries, gas=True)
 
     async_add_entities(entities)
 
@@ -205,8 +219,69 @@ async def async_setup_entry(
             ]
             async_add_entities(meter_entities, config_subentry_id=subentry.subentry_id)
 
+    gas_cost_added_subentries: set[str] = set()
+    if is_gas_migrated:
+        is_therm_portal = coordinator.client.base_url in GAS_THERM_PORTALS
+        for subentry in coordinator.gas_subentries:
+            internal_id = subentry.data["internal_id"]
+            meter_number = subentry.data["meter_number"]
+            slot = int(subentry.data["slot"])
+            gas_entities: list[PsegBaseSensor] = [
+                PsegGasConsumptionSensor(
+                    coordinator,
+                    entry,
+                    internal_id=internal_id,
+                    meter_number=meter_number,
+                    slot=slot,
+                ),
+            ]
+            if is_therm_portal:
+                gas_entities.append(
+                    PsegGasEnergySensor(
+                        coordinator,
+                        entry,
+                        internal_id=internal_id,
+                        meter_number=meter_number,
+                        slot=slot,
+                    )
+                )
+            if coordinator.has_gas_cost_for_meter(internal_id):
+                gas_cost_added_subentries.add(subentry.subentry_id)
+                gas_entities.append(
+                    PsegGasCostSensor(
+                        coordinator,
+                        entry,
+                        internal_id=internal_id,
+                        meter_number=meter_number,
+                        slot=slot,
+                    )
+                )
+            async_add_entities(gas_entities, config_subentry_id=subentry.subentry_id)
+
     def _add_gas_sensor() -> None:
         nonlocal gas_consumption_added, gas_energy_added, gas_cost_added
+        if is_gas_migrated:
+            for subentry in coordinator.gas_subentries:
+                if subentry.subentry_id in gas_cost_added_subentries:
+                    continue
+                internal_id = subentry.data["internal_id"]
+                if coordinator.has_gas_cost_for_meter(internal_id):
+                    gas_cost_added_subentries.add(subentry.subentry_id)
+                    async_add_entities(
+                        [
+                            PsegGasCostSensor(
+                                coordinator,
+                                entry,
+                                internal_id=internal_id,
+                                meter_number=subentry.data["meter_number"],
+                                slot=int(subentry.data["slot"]),
+                            )
+                        ],
+                        config_subentry_id=subentry.subentry_id,
+                    )
+            return
+        if coordinator.is_gas_migrated:
+            return
         new_entities: list[PsegBaseSensor] = []
         if not gas_consumption_added and coordinator.has_gas_service:
             gas_consumption_added = True
@@ -423,7 +498,49 @@ def _iso_date(value: Any) -> str | None:
     return str(value)
 
 
-class PsegGasUsageSensor(PsegBaseSensor):
+class PsegGasMeterSensor(PsegBaseSensor):
+    """Base sensor for a single gas meter (legacy account-level or subentry-scoped)."""
+
+    def __init__(
+        self,
+        coordinator: PsegDataUpdateCoordinator,
+        entry: ConfigEntry,
+        key: str,
+        *,
+        internal_id: str | None = None,
+        meter_number: str | None = None,
+        slot: int | None = None,
+    ) -> None:
+        """Initialize a gas meter sensor."""
+        super().__init__(coordinator, entry, key)
+        self._meter_internal_id = internal_id
+        self._meter_number = meter_number
+        self._slot = slot
+        if slot is not None:
+            suffix = slot_suffix(slot)
+            self._attr_unique_id = f"{entry.entry_id}_{key}{suffix}"
+            self.entity_id = f"sensor.pseg_{key}{suffix}"
+            self._attr_device_info = DeviceInfo(
+                **_meter_device_info(entry, slot, meter_number, gas=True)
+            )
+
+    @property
+    def _data(self) -> dict[str, Any] | None:
+        """Return this gas meter's data when subentry-scoped, else legacy top-level data."""
+        root = super()._data
+        if self._meter_internal_id is None:
+            return root
+        if not isinstance(root, Mapping):
+            return None
+        gas_meters = root.get("gas_meters")
+        if isinstance(gas_meters, Mapping):
+            records = gas_meters.get(self._meter_internal_id)
+            if isinstance(records, list):
+                return {"gas": records}
+        return None
+
+
+class PsegGasUsageSensor(PsegGasMeterSensor):
     """Base sensor for the latest natural gas billing-period usage."""
 
     _attr_state_class = None
@@ -500,8 +617,25 @@ class PsegGasConsumptionSensor(PsegGasUsageSensor):
     _attr_native_unit_of_measurement = UnitOfVolume.CENTUM_CUBIC_FEET
     _history_key = "ccf"
 
-    def __init__(self, coordinator: PsegDataUpdateCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator, entry, "gas_consumption")
+    def __init__(
+        self,
+        coordinator: PsegDataUpdateCoordinator,
+        entry: ConfigEntry,
+        *,
+        internal_id: str | None = None,
+        meter_number: str | None = None,
+        slot: int | None = None,
+    ) -> None:
+        super().__init__(
+            coordinator,
+            entry,
+            "gas_consumption",
+            internal_id=internal_id,
+            meter_number=meter_number,
+            slot=slot,
+        )
+        if slot is not None:
+            self._attr_name = "Consumption"
 
     def _usage(self, record: Mapping[str, Any]) -> float | None:
         """Return the billing period's usage as reported by the portal."""
@@ -519,8 +653,25 @@ class PsegGasEnergySensor(PsegGasUsageSensor):
     _attr_device_class = SensorDeviceClass.ENERGY
     _history_key = "energy"
 
-    def __init__(self, coordinator: PsegDataUpdateCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator, entry, "gas_energy")
+    def __init__(
+        self,
+        coordinator: PsegDataUpdateCoordinator,
+        entry: ConfigEntry,
+        *,
+        internal_id: str | None = None,
+        meter_number: str | None = None,
+        slot: int | None = None,
+    ) -> None:
+        super().__init__(
+            coordinator,
+            entry,
+            "gas_energy",
+            internal_id=internal_id,
+            meter_number=meter_number,
+            slot=slot,
+        )
+        if slot is not None:
+            self._attr_name = "Energy"
         self._attr_native_unit_of_measurement, self._factor = gas_energy_unit()
 
     def _usage(self, record: Mapping[str, Any]) -> float | None:
@@ -562,7 +713,7 @@ class PsegGasEnergySensor(PsegGasUsageSensor):
         }
 
 
-class PsegGasCostSensor(PsegBaseSensor):
+class PsegGasCostSensor(PsegGasMeterSensor):
     """Sensor for the latest natural gas billing-period cost in USD."""
 
     _attr_name = "Gas Cost"
@@ -571,8 +722,25 @@ class PsegGasCostSensor(PsegBaseSensor):
     _attr_native_unit_of_measurement = "USD"
     _attr_icon = "mdi:currency-usd"
 
-    def __init__(self, coordinator: PsegDataUpdateCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator, entry, "gas_cost")
+    def __init__(
+        self,
+        coordinator: PsegDataUpdateCoordinator,
+        entry: ConfigEntry,
+        *,
+        internal_id: str | None = None,
+        meter_number: str | None = None,
+        slot: int | None = None,
+    ) -> None:
+        super().__init__(
+            coordinator,
+            entry,
+            "gas_cost",
+            internal_id=internal_id,
+            meter_number=meter_number,
+            slot=slot,
+        )
+        if slot is not None:
+            self._attr_name = "Cost"
 
     @property
     def native_value(self) -> float | None:

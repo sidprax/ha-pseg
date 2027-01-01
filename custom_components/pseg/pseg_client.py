@@ -24,6 +24,7 @@ from .gas import (
     parse_gas_cost_data,
     parse_gas_data,
     parse_gas_dollar_usage_type,
+    parse_gas_meters,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -690,8 +691,16 @@ class PsegClient:
 
         return self._parse_chart_data(kwh_data)
 
-    def fetch_gas_data(self, months_back: int = 13) -> list[dict[str, Any]]:
-        """Fetch gas billing-period readings and restore the electric service."""
+    def fetch_gas_data(
+        self, months_back: int = 13, per_meter: bool = False
+    ) -> list[dict[str, Any]] | dict[str, Any]:
+        """Fetch gas billing-period readings and restore the electric service.
+
+        When per_meter is False (default), returns the automatically selected gas
+        meter's records (with legacy Dollar fallback). When per_meter is True,
+        returns {"records": selected_records, "meter_series_data": {name: records}}
+        where each per-meter series only attaches Dollar costs from the same meter.
+        """
         try:
             self._select_service_type(SERVICE_TYPE_GAS, strict=True)
             token = self._get_verification_token()
@@ -756,11 +765,19 @@ class PsegClient:
             ):
                 raise PsegAuthError("Session expired while reading gas chart data")
             try:
+                all_meter_series = parse_gas_meters(response_data) if per_meter else []
                 records = parse_gas_data(response_data)
             except (TypeError, ValueError) as err:
                 raise PsegConnectionError(f"Could not parse gas chart data: {err}") from err
             if not records:
                 raise PsegConnectionError("No gas billing-period readings returned from MyMeter")
+
+            meter_series_data: dict[str, list[dict[str, Any]]] = {}
+            if per_meter:
+                for series_records in all_meter_series:
+                    series_name = series_records[-1].get("meter")
+                    if isinstance(series_name, str) and series_name not in meter_series_data:
+                        meter_series_data[series_name] = series_records
 
             dollar_usage_type = parse_gas_dollar_usage_type(chart_json)
             if dollar_usage_type:
@@ -781,11 +798,22 @@ class PsegClient:
                             timeout=25,
                         )
                         if dollar_resp.status_code < 400 and not is_login_url(dollar_resp.url):
+                            dollar_json = dollar_resp.json()
                             cost_by_period = parse_gas_cost_data(
-                                dollar_resp.json(),
+                                dollar_json,
                                 meter=records[-1].get("meter"),
                             )
                             records = attach_gas_costs(records, cost_by_period)
+                            if per_meter:
+                                for series_name, series_records in list(meter_series_data.items()):
+                                    meter_costs = parse_gas_cost_data(
+                                        dollar_json,
+                                        meter=series_name,
+                                        allow_fallback=False,
+                                    )
+                                    meter_series_data[series_name] = attach_gas_costs(
+                                        series_records, meter_costs
+                                    )
                 except (requests.RequestException, ValueError, TypeError) as err:
                     _LOGGER.warning("Could not fetch PSE&G gas dollar chart data: %s", err)
                 finally:
@@ -800,6 +828,8 @@ class PsegClient:
                         except requests.RequestException as err:
                             _LOGGER.warning("Could not restore gas UsageType to CCF: %s", err)
 
+            if per_meter:
+                return {"records": records, "meter_series_data": meter_series_data}
             return records
         finally:
             try:
